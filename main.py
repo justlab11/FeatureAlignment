@@ -8,6 +8,7 @@ import logging
 import click
 import glob
 import json
+import shutil
 import random
 
 import datasets
@@ -86,27 +87,24 @@ def main(config_fname, estimate_out):
     SOURCE_NUM_CLASSES: int = CONFIG.dataset.source.num_classes
 
     # folder locations
-    MODEL_FOLDER: str = os.path.join(
-        CLASSIFIER_ID,
-        "models",
-    )
-    FILE_FOLDER: str = os.path.join(
-        CLASSIFIER_ID,
-        "files",
-    )
-    IMAGE_FOLDER: str = os.path.join(
-        CLASSIFIER_ID,
-        "images",
-    )
+    # <identifier>/pretrained/          base / mixed / contrast classifiers, shared by every run of this experiment
+    # <identifier>/runs/<run_id>/       one folder per run, never overwritten: models/ files/ images/ logs/ config.yaml
+    # (a GPU-estimate pass is not a run and writes to <identifier>/estimate/)
+    RUN_ID: str = runlog.new_run_id()
+    RUN_DIR: str = os.path.join(CLASSIFIER_ID, "estimate" if estimate_out else os.path.join("runs", RUN_ID))
+    PRETRAINED_FOLDER: str = os.path.join(CLASSIFIER_ID, "pretrained")
+    MODEL_FOLDER: str = os.path.join(RUN_DIR, "models")
+    FILE_FOLDER: str = os.path.join(RUN_DIR, "files")
+    IMAGE_FOLDER: str = os.path.join(RUN_DIR, "images")
+    log_folder: str = os.path.join(RUN_DIR, "logs")
 
-    log_folder: str = os.path.join(
-        CLASSIFIER_ID,
-        "logs",
-    )
-
-    print(f"Run location: {CLASSIFIER_ID}")
-    for folder in [MODEL_FOLDER, FILE_FOLDER, IMAGE_FOLDER, log_folder]:
+    print(f"Run location: {RUN_DIR}")
+    for folder in [MODEL_FOLDER, FILE_FOLDER, IMAGE_FOLDER, log_folder] + ([] if estimate_out else [PRETRAINED_FOLDER]):
         os.makedirs(folder, exist_ok=True)
+    if not estimate_out:
+        shutil.copy(config_fname, os.path.join(RUN_DIR, "config.yaml"))
+        with open(os.path.join(CLASSIFIER_ID, "latest_run.txt"), "w") as f:
+            f.write(RUN_ID)
 
     # enable reproducibility
     _seed_everything(RNG)
@@ -116,11 +114,12 @@ def main(config_fname, estimate_out):
     # start logging: text log + console, and the structured event stream (see runlog.py)
     level: int = logging.DEBUG if CONFIG.verbose else logging.INFO
     runlog.start(
-        run_dir=os.path.join(log_folder, "estimate") if estimate_out else log_folder,  # estimate passes keep out of the real run's stream
+        run_dir=log_folder,
+        run_id=RUN_ID,
         config=CONFIG.model_dump(),
         level=level,
         seeds={"rng_seed": RNG},
-        extra_meta={"config_fname": config_fname, "classifier_id": CLASSIFIER_ID},
+        extra_meta={"config_fname": config_fname, "classifier_id": CLASSIFIER_ID, "run_dir": RUN_DIR, "pretrained_folder": PRETRAINED_FOLDER},
     )
 
     logger = logging.getLogger(__name__)
@@ -453,22 +452,22 @@ def main(config_fname, estimate_out):
     suffix = f"{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}"
 
     logger.info("\nTraining Base Model")
-    base_model_file = f"{MODEL_FOLDER}/base_classifier_{suffix}.pt"
+    base_model_file = f"{PRETRAINED_FOLDER}/base_classifier_{suffix}.pt"
     base_model_trainer = make_model_trainer("base")
     provide_model("base", base_model_trainer, base_model_file,
                   expect={"target_only": True, "num_epochs": CONFIG.classifier.mixed_num_epochs},
                   train=lambda: train_classifier(base_model_trainer, base_model_file, target_only=True))
 
     logger.info("\nTraining Mixed Model")
-    mixed_model_file = f"{MODEL_FOLDER}/mixed_classifier_{suffix}.pt"
+    mixed_model_file = f"{PRETRAINED_FOLDER}/mixed_classifier_{suffix}.pt"
     mixed_model_trainer = make_model_trainer("mixed")
     provide_model("mixed", mixed_model_trainer, mixed_model_file,
                   expect={"target_only": False, "num_epochs": CONFIG.classifier.mixed_num_epochs},
                   train=lambda: train_classifier(mixed_model_trainer, mixed_model_file, target_only=False))
 
     logger.info("\nTraining Contrastive Model")
-    contrast_model_file = f"{MODEL_FOLDER}/contrast_body_{suffix}.pt"
-    contrast_full_model_file = f"{MODEL_FOLDER}/contrast_full_{suffix}.pt"
+    contrast_model_file = f"{PRETRAINED_FOLDER}/contrast_body_{suffix}.pt"
+    contrast_full_model_file = f"{PRETRAINED_FOLDER}/contrast_full_{suffix}.pt"
     contrast_model_trainer = make_model_trainer("contrast")
     best_temp = provide_model(
         "contrast", contrast_model_trainer, contrast_full_model_file,
@@ -478,9 +477,9 @@ def main(config_fname, estimate_out):
     ).get("temperature")
 
     logger.info("\nGetting Model Accuracy")
-    base_model_file = f"{MODEL_FOLDER}/base_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    mixed_model_file = f"{MODEL_FOLDER}/mixed_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    contrast_model_file = f"{MODEL_FOLDER}/contrast_full_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
+    base_model_file = f"{PRETRAINED_FOLDER}/base_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
+    mixed_model_file = f"{PRETRAINED_FOLDER}/mixed_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
+    contrast_model_file = f"{PRETRAINED_FOLDER}/contrast_full_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
 
     if CONFIG.classifier.train_baseline:
         logger.info(f"Baseline Model Accuracy: {round(baseline_acc*100, 2)}%")

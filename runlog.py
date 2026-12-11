@@ -154,8 +154,12 @@ def run_id() -> str | None:
     return _state["run_id"]
 
 
+def new_run_id() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+
+
 def start(run_dir: str, config: dict | None = None, level: int = logging.INFO, seeds: dict | None = None,
-          console: bool = True, extra_meta: dict | None = None) -> str:
+          console: bool = True, extra_meta: dict | None = None, run_id: str | None = None) -> str:
     """
     Sets up the text log (file + console), opens the event stream and writes this run's metadata. Returns the run id.
     Starting again in the same `run_dir` appends: events and metadata from every start stay in the files.
@@ -164,7 +168,7 @@ def start(run_dir: str, config: dict | None = None, level: int = logging.INFO, s
         finish("restarted")
 
     os.makedirs(run_dir, exist_ok=True)
-    _state["run_id"] = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    _state["run_id"] = run_id or new_run_id()
     _state["start_time"] = time.time()
     _state["scopes"] = []
     _state["finished"] = False

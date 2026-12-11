@@ -1,7 +1,8 @@
 """
 Prints a readable summary of a run from its event stream, and compares two spans on the same validation images.
 
-    python show_run.py <run>/logs                       summary of the latest run in that folder
+    python show_run.py <experiment>                     summary of the experiment's latest run
+    python show_run.py <experiment>/runs/<run_id>       a specific run (its logs/ folder or events.jsonl also work)
     python show_run.py <run>/logs --run-id 2026...      a specific run (a folder can hold several)
     python show_run.py <run>/logs --curves mixed 3      epoch-by-epoch alignment and head-fit curves for one span
     python show_run.py <run>/logs --compare mixed pre 3        paired comparison of the unaligned model and span 3
@@ -36,7 +37,15 @@ def _select_run(events, run_id):
 
 
 def _events_path(path):
-    return path if path.endswith(".jsonl") else os.path.join(path, "events.jsonl")
+    """Accepts an experiment folder (latest run), a run folder, a run's logs folder or an events.jsonl."""
+    if path.endswith(".jsonl"):
+        return path
+    if os.path.isfile(os.path.join(path, "latest_run.txt")):
+        with open(os.path.join(path, "latest_run.txt")) as f:
+            path = os.path.join(path, "runs", f.read().strip())
+    if os.path.isdir(os.path.join(path, "logs")):
+        path = os.path.join(path, "logs")
+    return os.path.join(path, "events.jsonl")
 
 
 def _meta_for(path, run_id):
