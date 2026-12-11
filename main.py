@@ -335,10 +335,10 @@ def main(config_fname, estimate_out):
     logger.info("RUNNING ESTIMATES")
     logger.info("-----------------")
     ESTIMATES = estimates.run_estimates(
-        classifier_factory=lambda: models.DynamicResNet(resnet_type=CONFIG.classifier.model, num_classes=TARGET_NUM_CLASSES),
+        classifier_factory=lambda: helpers.build_classifier(CONFIG.classifier.model, TARGET_NUM_CLASSES, CONFIG.classifier.split),
         unet_factory=build_unet,
         proj_head=trainer.ClassifierTrainer(
-            classifier=models.DynamicResNet(resnet_type=CONFIG.classifier.model, num_classes=TARGET_NUM_CLASSES),
+            classifier=helpers.build_classifier(CONFIG.classifier.model, TARGET_NUM_CLASSES, CONFIG.classifier.split),
             alignment_model=build_unet(),
             dataloaders=cls_dl_set,
         ).proj_head,
@@ -405,128 +405,74 @@ def main(config_fname, estimate_out):
     else:
         logger.info("Skipping baseline model training because `train_baseline` is set to False in the config file.")
 
+    def make_model_trainer(role: str) -> trainer.FullTrainer:
+        """A fresh classifier + UNet for one role; the seed is reset so a role does not depend on what ran before it."""
+        _seed_everything(RNG)
+        return trainer.FullTrainer(
+            classifier=helpers.build_classifier(model_name=CONFIG.classifier.model, num_classes=TARGET_NUM_CLASSES, split=CONFIG.classifier.split),
+            alignment_model=build_unet(),
+            alignment_loss=LOSS,
+            classifier_dataloaders=cls_dl_set,
+            alignment_dataloaders=align_dl_set,
+            file_folder=FILE_FOLDER,
+            image_folder=IMAGE_FOLDER,
+            classifier_name=role,
+            classifier_lr=CLASSIFIER_LR,
+            classifier_weight_decay=CLASSIFIER_WD,
+        )
+
+    def provide_model(role: str, model_trainer: trainer.FullTrainer, saved_file: str, expect: dict, train: Callable[[], dict]) -> dict:
+        """
+        Fills one model slot. Order of preference: the path given in `classifier.load_paths[role]` (must exist), then a
+        file already in the model folder, then training. Every route is recorded as a `model_source` event.
+        """
+        explicit = CONFIG.classifier.load_paths.get(role)
+        if explicit and not os.path.exists(explicit):
+            raise FileNotFoundError(f"classifier.load_paths.{role} = {explicit} does not exist")
+        path = explicit or saved_file
+        with runlog.scope(role=role, phase="pretrain"):
+            if not os.path.exists(path):
+                extra = train()
+                runlog.event("model_source", source="trained", path=path, sha256=runlog.file_sha256(path), **extra)
+                return extra
+            logger.warning(f"Loading existing {role} classifier from {path} instead of training it")
+            checkpoints.load(model_trainer.classifier, path, what=f"{role} classifier", strict=CONFIG.classifier.strict_checkpoints,
+                             expect={**CLASSIFIER_CHECK, "role": role, **expect})
+            runlog.event("model_source", source="loaded", path=path, sha256=runlog.file_sha256(path), explicit_path=bool(explicit))
+            return {}
+
+    def train_classifier(model_trainer: trainer.FullTrainer, filename: str, target_only: bool) -> dict:
+        model_trainer.classifier_trainer.classification_train_loop(
+            classifier_filename=filename, device=DEVICE, num_epochs=CONFIG.classifier.mixed_num_epochs,
+            target_only=target_only, use_alignment=False)
+        return {}
+
+    suffix = f"{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}"
+
     logger.info("\nTraining Base Model")
-    base_model_file = f"{MODEL_FOLDER}/base_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    _seed_everything(RNG)  # so the base model does not depend on how much RNG earlier steps consumed
-
-    model = helpers.build_classifier(
-        model_name=CONFIG.classifier.model,
-        num_classes=TARGET_NUM_CLASSES
-    )
-
-    unet = build_unet()
-
-    base_model_trainer = trainer.FullTrainer(
-        classifier=model,
-        alignment_model=unet,
-        alignment_loss=LOSS,
-        classifier_dataloaders=cls_dl_set,
-        alignment_dataloaders=align_dl_set,
-        file_folder = FILE_FOLDER,
-        image_folder = IMAGE_FOLDER,
-        classifier_name="base",
-        classifier_lr=CLASSIFIER_LR,
-        classifier_weight_decay=CLASSIFIER_WD
-    )
-
-    with runlog.scope(role="base", phase="pretrain"):
-        if not os.path.exists(base_model_file):
-            base_model_trainer.classifier_trainer.classification_train_loop(
-                classifier_filename = base_model_file,
-                device=DEVICE,
-                num_epochs=CONFIG.classifier.mixed_num_epochs,
-                target_only=True,
-                use_alignment=False
-            )
-            runlog.event("model_source", source="trained", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
-        else:
-            logger.warning(f"Loading existing base classifier from {base_model_file} instead of training it")
-            checkpoints.load(base_model_trainer.classifier, base_model_file, what="base classifier", strict=CONFIG.classifier.strict_checkpoints,
-                             expect={**CLASSIFIER_CHECK, "role": "base", "target_only": True, "num_epochs": CONFIG.classifier.mixed_num_epochs})
-            runlog.event("model_source", source="loaded", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
+    base_model_file = f"{MODEL_FOLDER}/base_classifier_{suffix}.pt"
+    base_model_trainer = make_model_trainer("base")
+    provide_model("base", base_model_trainer, base_model_file,
+                  expect={"target_only": True, "num_epochs": CONFIG.classifier.mixed_num_epochs},
+                  train=lambda: train_classifier(base_model_trainer, base_model_file, target_only=True))
 
     logger.info("\nTraining Mixed Model")
-    mixed_model_file = f"{MODEL_FOLDER}/mixed_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    _seed_everything(RNG)
-
-    model = helpers.build_classifier(
-        model_name=CONFIG.classifier.model,
-        num_classes=TARGET_NUM_CLASSES
-    )
-
-    unet = build_unet()
-
-    mixed_model_trainer = trainer.FullTrainer(
-        classifier=model,
-        alignment_model=unet,
-        alignment_loss=LOSS,
-        classifier_dataloaders=cls_dl_set,
-        alignment_dataloaders=align_dl_set,
-        file_folder = FILE_FOLDER,
-        image_folder = IMAGE_FOLDER,
-        classifier_name="mixed",
-        classifier_lr=CLASSIFIER_LR,
-        classifier_weight_decay=CLASSIFIER_WD
-    )
-
-    with runlog.scope(role="mixed", phase="pretrain"):
-        if not os.path.exists(mixed_model_file):
-            mixed_model_trainer.classifier_trainer.classification_train_loop(
-                classifier_filename = mixed_model_file,
-                device=DEVICE,
-                num_epochs=CONFIG.classifier.mixed_num_epochs,
-                target_only=False,
-                use_alignment=False
-            )
-            runlog.event("model_source", source="trained", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
-        else:
-            logger.warning(f"Loading existing mixed classifier from {mixed_model_file} instead of training it")
-            checkpoints.load(mixed_model_trainer.classifier, mixed_model_file, what="mixed classifier", strict=CONFIG.classifier.strict_checkpoints,
-                             expect={**CLASSIFIER_CHECK, "role": "mixed", "target_only": False, "num_epochs": CONFIG.classifier.mixed_num_epochs})
-            runlog.event("model_source", source="loaded", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
+    mixed_model_file = f"{MODEL_FOLDER}/mixed_classifier_{suffix}.pt"
+    mixed_model_trainer = make_model_trainer("mixed")
+    provide_model("mixed", mixed_model_trainer, mixed_model_file,
+                  expect={"target_only": False, "num_epochs": CONFIG.classifier.mixed_num_epochs},
+                  train=lambda: train_classifier(mixed_model_trainer, mixed_model_file, target_only=False))
 
     logger.info("\nTraining Contrastive Model")
-    contrast_model_file = f"{MODEL_FOLDER}/contrast_body_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    contrast_full_model_file = f"{MODEL_FOLDER}/contrast_full_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
-    _seed_everything(RNG)
-
-    model = helpers.build_classifier(
-        model_name=CONFIG.classifier.model,
-        num_classes=TARGET_NUM_CLASSES
-    )
-
-    unet = build_unet()
-
-    contrast_model_trainer = trainer.FullTrainer(
-        classifier=model,
-        alignment_model=unet,
-        alignment_loss=LOSS,
-        classifier_dataloaders=cls_dl_set,
-        alignment_dataloaders=align_dl_set,
-        file_folder = FILE_FOLDER,
-        image_folder = IMAGE_FOLDER,
-        classifier_name="contrast",
-        classifier_lr=CLASSIFIER_LR,
-        classifier_weight_decay=CLASSIFIER_WD
-    )
-
-    best_temp = None
-    with runlog.scope(role="contrast", phase="pretrain"):
-        if not os.path.exists(contrast_full_model_file):
-            best_temp = contrast_model_trainer.classifier_trainer.contrastive_train_loop(
-                filename = contrast_model_file,
-                device=DEVICE,
-                num_epochs=CONFIG.classifier.contrast_num_epochs,
-                temp_range=[0.05],
-            )
-            runlog.event("model_source", source="trained", path=contrast_full_model_file,
-                         sha256=runlog.file_sha256(contrast_full_model_file), temperature=best_temp)
-        else:
-            logger.warning(f"Loading existing contrast classifier from {contrast_full_model_file} instead of training it")
-            checkpoints.load(contrast_model_trainer.classifier, contrast_full_model_file, what="contrast classifier", strict=CONFIG.classifier.strict_checkpoints,
-                             expect={**CLASSIFIER_CHECK, "role": "contrast", "target_only": False, "num_epochs": CONFIG.classifier.contrast_num_epochs})
-            runlog.event("model_source", source="loaded", path=contrast_full_model_file,
-                         sha256=runlog.file_sha256(contrast_full_model_file))
+    contrast_model_file = f"{MODEL_FOLDER}/contrast_body_{suffix}.pt"
+    contrast_full_model_file = f"{MODEL_FOLDER}/contrast_full_{suffix}.pt"
+    contrast_model_trainer = make_model_trainer("contrast")
+    best_temp = provide_model(
+        "contrast", contrast_model_trainer, contrast_full_model_file,
+        expect={"target_only": False, "num_epochs": CONFIG.classifier.contrast_num_epochs},
+        train=lambda: {"temperature": contrast_model_trainer.classifier_trainer.contrastive_train_loop(
+            filename=contrast_model_file, device=DEVICE, num_epochs=CONFIG.classifier.contrast_num_epochs, temp_range=[0.05])},
+    ).get("temperature")
 
     logger.info("\nGetting Model Accuracy")
     base_model_file = f"{MODEL_FOLDER}/base_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
@@ -565,7 +511,7 @@ def main(config_fname, estimate_out):
     if TARGET_NUM_CLASSES == 10 and SOURCE_NUM_CLASSES == 10: 
         tsne_plotter = plotters.TSNE_Plotter(
             dataloaders=cls_dl_set,
-            embed_size=model.get_body_output_size(),
+            embed_size=base_model_trainer.classifier.get_body_output_size(),
             bs=BATCH_SIZE
         )
 
@@ -703,7 +649,7 @@ def main(config_fname, estimate_out):
     if TARGET_NUM_CLASSES == 10 and SOURCE_NUM_CLASSES == 10:
         tsne_plotter = plotters.TSNE_Plotter(
             dataloaders=cls_dl_set,
-            embed_size=model.get_body_output_size(),
+            embed_size=base_model_trainer.classifier.get_body_output_size(),
             bs=BATCH_SIZE
         )
 

@@ -9,6 +9,7 @@ from sklearn.model_selection import train_test_split
 from collections import Counter
 
 import models
+import blocks
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,9 @@ def build_unet(size:str, attention:bool=False, base_channels:int=32, noise_chann
     
     return unet
 
-def build_classifier(model_name, num_classes):
+def build_classifier(model_name, num_classes, split="legacy"):
+    if split == "blocks":
+        return blocks.build(model_name, num_classes)
     if "resnet" in model_name:
         return models.DynamicResNet(resnet_type=model_name, num_classes=num_classes)
     elif "vgg" in model_name:

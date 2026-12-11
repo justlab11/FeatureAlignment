@@ -38,6 +38,11 @@ class ClassifierConfig(BaseModel):
     train_baseline: bool
     # a saved classifier made with other settings than this run's is a warning by default; True makes it an error
     strict_checkpoints: bool = False
+    # "legacy" keeps the hand-written DynamicResNet / DynamicVGGBlockwise; "blocks" cuts the torchvision network with
+    # the split function registered in blocks.py (same behaviour, any architecture with a split can be added)
+    split: Literal["legacy", "blocks"] = "legacy"
+    # role (base / mixed / contrast) -> path of an already trained model to use instead of training or finding one in the model folder
+    load_paths: dict[str, str] = {}
 
 class UNetConfig(BaseModel):
     loss: str
