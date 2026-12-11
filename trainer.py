@@ -11,12 +11,14 @@ import json
 import random
 from typing import List
 import shutil
+import time
 
 from models import DynamicCNN
 from losses import supervised_contrastive_loss, ISEBSW, mmdfuse, fully_supervised_contrastive_loss
 from datasets import CombinedDataset
 from type_defs import DataLoaderSet
 from helpers import compute_layer_loss
+import runlog
 from plotters import plot_examples, EBSW_Plotter, divergence_plots, gap_closed_heatmap, span_accuracy_plot
 
 logger = logging.getLogger(__name__)
@@ -284,7 +286,7 @@ class ClassifierTrainer:
             )
                         
             for epoch in range(num_epochs):
-                _ = self._contrastive_run(
+                train_loss = self._contrastive_run(
                     optimizer=optimizer,
                     dataloader=self.train_loader,
                     device=device,
@@ -298,7 +300,12 @@ class ClassifierTrainer:
                     temperature=temp
                 )
                 
-                if val_loss < best_val_loss:
+                new_best = val_loss < best_val_loss
+                runlog.event("contrastive_epoch", epoch=epoch + 1, temperature=temp, train_loss=train_loss, val_loss=val_loss,
+                             best_val_loss=min(val_loss, best_val_loss), new_best=new_best)
+                logger.info(f"\tContrastive epoch {epoch+1} (temp {temp}): Train- {train_loss:.4f}, Val- {val_loss:.4f}"
+                            + (" <- New Best" if new_best else ""))
+                if new_best:
                     best_val_loss = val_loss
                     best_temp = temp
                     torch.save(self.classifier.state_dict(), classifier_filename)
@@ -408,6 +415,15 @@ class ClassifierTrainer:
         self.last_history = []
         n_val = len(self.val_loader.dataset)
 
+        runlog.event(
+            "classifier_fit_start",
+            target_only=target_only, use_alignment=use_alignment, num_epochs=num_epochs, lr=self.lr,
+            weight_decay=self.weight_decay, body_lr_scale=body_lr_scale, min_delta_se=min_delta_se,
+            body_frozen=bool(self.classifier.freeze_body), head_frozen=bool(self.classifier.freeze_head),
+            trainable_params=sum(p.numel() for p in self.classifier.parameters() if p.requires_grad),
+            n_train_batches=len(self.train_loader), n_val=n_val,
+        )
+
         self.classifier.to(device)
         self.alignment_model.to(device)
         self.alignment_model.eval()
@@ -449,13 +465,15 @@ class ClassifierTrainer:
             })
 
             p_best = min(max(best_val_acc, 0.0), 1.0)
-            if val_acc > best_val_acc + min_delta_se * (p_best * (1 - p_best) / n_val) ** 0.5:
+            new_best = val_acc > best_val_acc + min_delta_se * (p_best * (1 - p_best) / n_val) ** 0.5
+            if new_best:
                 log_message += " <- New Best"
                 best_val_acc = val_acc
                 best_val_loss = val_loss
                 torch.save(self.classifier.state_dict(), classifier_filename)
 
             logger.info(log_message)
+            runlog.event("classifier_epoch", **self.last_history[-1], new_best=new_best, best_val_acc=best_val_acc)
 
         # Fall back if val_acc never exceeded the initial best (e.g. 0% every epoch),
         # so a checkpoint always exists and downstream load_state_dict doesn't crash.
@@ -467,6 +485,7 @@ class ClassifierTrainer:
             torch.save(self.classifier.state_dict(), classifier_filename)
 
         self.classifier.load_state_dict(torch.load(classifier_filename, weights_only=True))
+        runlog.event("classifier_fit_end", best_val_acc=best_val_acc, best_val_loss=best_val_loss, checkpoint=classifier_filename)
 
         return best_val_acc
 
@@ -580,9 +599,18 @@ class AlignmentTrainer:
         alignment_nan = False
         self.last_history = []
 
+        runlog.event(
+            "alignment_fit_start",
+            layers=layers, epochs=epochs, rel_tol=rel_tol, lr=3e-4, max_grad_norm=max_norm,
+            n_train_batches=len(self.train_loader), n_val_batches=len(self.val_loader),
+            alignment_params=sum(p.numel() for p in self.alignment_model.parameters()),
+        )
+
         for epoch in range(epochs):
+            epoch_started = time.time()
             self.alignment_model.train()
             train_loss = 0
+            grad_norm_sum, grad_norm_max, n_steps = 0.0, 0.0, 0
 
             for target_samples, source_samples, labels in self.train_loader:
                 labels = labels.long()
@@ -622,17 +650,22 @@ class AlignmentTrainer:
                 if alignment_nan:
                     break
 
-                torch.nn.utils.clip_grad_norm_(self.alignment_model.parameters(), max_norm)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(self.alignment_model.parameters(), max_norm))
+                grad_norm_sum += grad_norm
+                grad_norm_max = max(grad_norm_max, grad_norm)
+                n_steps += 1
 
                 alignment_optimizer.step()
 
                 train_loss += loss.item()
-            
+
             train_loss /= len(self.train_loader)
 
             alignment_scheduler.step()
             if alignment_nan:
                 alignment_nan = False
+                logger.warning(f"\tAlignment epoch {epoch+1}: NaN/Inf gradient, stopping alignment early")
+                runlog.event("alignment_nan", epoch=epoch + 1, best_val_loss=best_val)
                 break
 
             self.alignment_model.eval()
@@ -676,14 +709,22 @@ class AlignmentTrainer:
             self.last_history.append({"epoch": epoch + 1, "train_loss": train_loss, "val_loss": val_loss})
 
             log_message = f"\tAlignment Epoch {epoch+1}: Train- {train_loss}, Val- {val_loss}"
-            if val_loss < best_val * (1 - rel_tol):
+            new_best = val_loss < best_val * (1 - rel_tol)
+            if new_best:
                 log_message += " <- New Best"
                 best_val = val_loss
                 torch.save(self.alignment_model.state_dict(), alignment_fname)
 
             logger.info(log_message)
-        
-        self.alignment_model.load_state_dict(torch.load(alignment_fname, weights_only=True)) 
+            runlog.event(
+                "alignment_epoch", epoch=epoch + 1, train_loss=train_loss, val_loss=val_loss, new_best=new_best,
+                best_val_loss=best_val, lr=alignment_optimizer.param_groups[0]["lr"],
+                grad_norm_mean=grad_norm_sum / max(n_steps, 1), grad_norm_max=grad_norm_max,
+                seconds=round(time.time() - epoch_started, 2),
+            )
+
+        self.alignment_model.load_state_dict(torch.load(alignment_fname, weights_only=True))
+        runlog.event("alignment_fit_end", best_val_loss=best_val, epochs_run=len(self.last_history), checkpoint=alignment_fname)
 
         return best_val
 
@@ -806,168 +847,218 @@ class FullTrainer:
         target_target_distances.append(target_target)
         target_source_distances.append(target_source)
 
+        runlog.event(
+            "cascade_start",
+            num_layers=num_layers, num_epochs=num_epochs, patience=patience, improvement_se=improvement_se,
+            alignment_rel_tol=alignment_rel_tol, body_lr_scale=body_lr_scale, max_inner_iterations=max_inner_iterations,
+            n_val=n_val, pre_alignment_val_acc=pre_alignment_val_acc, pre_alignment_test_acc=pre_alignment_test_acc,
+            target_target_mean=np.nanmean(target_target, axis=0), target_source_mean=np.nanmean(target_source, axis=0),
+        )
+
         for i in range(1, num_layers + 1):
             layer_set: List[int] = layers[-i:]
             start_layer: int = layer_set[0]
-            logger.info(f"COVERING LAYERS: {layer_set}\n")
+            with runlog.scope(span=start_layer):
+                runlog.event("span_start", layers=layer_set)
+                logger.info(f"COVERING LAYERS: {layer_set}\n")
 
-            # File os.paths for this span
-            working_classifier_fname = os.path.splitext(classifier_fname)[0] + f"-{start_layer}-working.pt"
-            working_alignment_fname  = os.path.splitext(alignment_fname)[0]  + f"-{start_layer}-working.pt"
-            best_classifier_fname    = os.path.splitext(classifier_fname)[0] + f"-{start_layer}-best.pt"
-            best_alignment_fname     = os.path.splitext(alignment_fname)[0]  + f"-{start_layer}-best.pt"
-            alignment_layer_examples_fname = os.path.splitext(examples_fname)[0] + f"-{start_layer}.pdf"
+                # File os.paths for this span
+                working_classifier_fname = os.path.splitext(classifier_fname)[0] + f"-{start_layer}-working.pt"
+                working_alignment_fname  = os.path.splitext(alignment_fname)[0]  + f"-{start_layer}-working.pt"
+                best_classifier_fname    = os.path.splitext(classifier_fname)[0] + f"-{start_layer}-best.pt"
+                best_alignment_fname     = os.path.splitext(alignment_fname)[0]  + f"-{start_layer}-best.pt"
+                alignment_layer_examples_fname = os.path.splitext(examples_fname)[0] + f"-{start_layer}.pdf"
 
-            # Reset classifier to fixed pre-trained starting point for this span
-            self.classifier.load_state_dict(torch.load(pretrained_fname, weights_only=True))
+                # Reset classifier to fixed pre-trained starting point for this span
+                self.classifier.load_state_dict(torch.load(pretrained_fname, weights_only=True))
 
-            # Reset the alignment model to its initial state for this span
-            self.alignment_model.load_state_dict(torch.load(initial_alignment_fname, weights_only=True))
+                # Reset the alignment model to its initial state for this span
+                self.alignment_model.load_state_dict(torch.load(initial_alignment_fname, weights_only=True))
 
-            best_span_val_acc = 0.0
-            iters_without_improvement = 0
-            inner_records = []
+                best_span_val_acc = 0.0
+                iters_without_improvement = 0
+                inner_records = []
 
-            inner_iter = 0
-            while True:
-                logger.info(f"\tSpan {start_layer} | Inner iteration {inner_iter + 1}")
+                inner_iter = 0
+                while True:
+                    logger.info(f"\tSpan {start_layer} | Inner iteration {inner_iter + 1}")
+                    runlog.update_scope(inner_iter=inner_iter + 1)
 
-                # Step 1: Train alignment model (classifier frozen)
-                self.classifier.eval()
-                for param in self.classifier.parameters():
-                    param.requires_grad = False
+                    # Step 1: Train alignment model (classifier frozen)
+                    self.classifier.eval()
+                    for param in self.classifier.parameters():
+                        param.requires_grad = False
 
-                self.alignment_trainer.cascade_alignment_train_loop(
-                    layers=layer_set,
-                    device=device,
-                    alignment_fname=working_alignment_fname,
-                    epochs=num_epochs,
-                    rel_tol=alignment_rel_tol,
-                )
-                alignment_history = list(self.alignment_trainer.last_history)
+                    with runlog.scope(step="alignment"), runlog.timed("alignment_fit"):
+                        self.alignment_trainer.cascade_alignment_train_loop(
+                            layers=layer_set,
+                            device=device,
+                            alignment_fname=working_alignment_fname,
+                            epochs=num_epochs,
+                            rel_tol=alignment_rel_tol,
+                        )
+                    alignment_history = list(self.alignment_trainer.last_history)
 
-                # Load the best alignment weights from this alignment run
-                self.alignment_model.load_state_dict(
-                    torch.load(working_alignment_fname, weights_only=True)
-                )
+                    # Load the best alignment weights from this alignment run
+                    self.alignment_model.load_state_dict(
+                        torch.load(working_alignment_fname, weights_only=True)
+                    )
 
-                # Step 2: Fine-tune the classifier head; the body stays frozen unless body_lr_scale > 0 (then it
-                # trains at that fraction of the lr, with BatchNorm stats kept fixed)
-                self.classifier.train()
-                self.classifier.set_freeze_head(False)
-                self.classifier.set_freeze_body(body_lr_scale <= 0)
-                self.classifier_trainer.keep_batchnorm_eval = body_lr_scale > 0
+                    # Step 2: Fine-tune the classifier head; the body stays frozen unless body_lr_scale > 0 (then it
+                    # trains at that fraction of the lr, with BatchNorm stats kept fixed)
+                    self.classifier.train()
+                    self.classifier.set_freeze_head(False)
+                    self.classifier.set_freeze_body(body_lr_scale <= 0)
+                    self.classifier_trainer.keep_batchnorm_eval = body_lr_scale > 0
 
-                self.classifier_trainer.classification_train_loop(
-                    classifier_filename=working_classifier_fname,
-                    device=device,
-                    num_epochs=num_epochs,
-                    use_alignment=True,
-                    min_delta_se=improvement_se,
-                    body_lr_scale=body_lr_scale,
-                )
-                # Load best classifier weights from this finetuning run
-                self.classifier.load_state_dict(
-                    torch.load(working_classifier_fname, weights_only=True)
-                )
+                    with runlog.scope(step="head_fit"), runlog.timed("head_fit"):
+                        self.classifier_trainer.classification_train_loop(
+                            classifier_filename=working_classifier_fname,
+                            device=device,
+                            num_epochs=num_epochs,
+                            use_alignment=True,
+                            min_delta_se=improvement_se,
+                            body_lr_scale=body_lr_scale,
+                        )
+                    # Load best classifier weights from this finetuning run
+                    self.classifier.load_state_dict(
+                        torch.load(working_classifier_fname, weights_only=True)
+                    )
 
-                # Evaluate on validation set
-                val_loss, val_acc = self.classifier_trainer.evaluate_model(device=device)
+                    # Evaluate on validation set
+                    val_loss, val_acc = self.classifier_trainer.evaluate_model(device=device)
 
-                logger.info(f"\tSpan {start_layer} | Iter {inner_iter + 1} | Val acc: {val_acc*100:.2f}%")
+                    logger.info(f"\tSpan {start_layer} | Iter {inner_iter + 1} | Val acc: {val_acc*100:.2f}%")
 
-                inner_records.append({
-                    "iteration": inner_iter + 1,
-                    "val_acc": val_acc,
-                    "val_loss": val_loss,
-                    "alignment_history": alignment_history,
-                    "head_history": list(self.classifier_trainer.last_history),
-                })
+                    inner_records.append({
+                        "iteration": inner_iter + 1,
+                        "val_acc": val_acc,
+                        "val_loss": val_loss,
+                        "alignment_history": alignment_history,
+                        "head_history": list(self.classifier_trainer.last_history),
+                    })
 
-                # an iteration only counts as progress if it clears the sampling noise of the val accuracy
-                span_tol = improvement_se * (best_span_val_acc * (1 - best_span_val_acc) / n_val) ** 0.5
-                if val_acc > best_span_val_acc + span_tol:
-                    best_span_val_acc = val_acc
-                    iters_without_improvement = 0
-                    # Promote working checkpoints to span-best
+                    # an iteration only counts as progress if it clears the sampling noise of the val accuracy
+                    span_tol = improvement_se * (best_span_val_acc * (1 - best_span_val_acc) / n_val) ** 0.5
+                    improved = val_acc > best_span_val_acc + span_tol
+                    previous_best = best_span_val_acc
+                    if improved:
+                        best_span_val_acc = val_acc
+                        iters_without_improvement = 0
+                        # Promote working checkpoints to span-best
+                        shutil.copy(working_classifier_fname, best_classifier_fname)
+                        shutil.copy(working_alignment_fname, best_alignment_fname)
+                    else:
+                        iters_without_improvement += 1
+
+                    # the decision behind the inner loop: why it kept going or stopped
+                    runlog.event(
+                        "inner_iteration", val_acc=val_acc, val_loss=val_loss, previous_best_val_acc=previous_best,
+                        required_gain=span_tol, improved=improved, best_span_val_acc=best_span_val_acc,
+                        iters_without_improvement=iters_without_improvement,
+                        alignment_best_val_loss=min((h["val_loss"] for h in alignment_history), default=None),
+                        alignment_epochs_run=len(alignment_history),
+                        head_best_val_acc=max((h["val_acc"] for h in self.classifier_trainer.last_history), default=None),
+                        **{f"head_final_{k}": self.classifier_trainer.last_history[-1][k]
+                           for k in ("train_target_acc", "train_source_acc")} if self.classifier_trainer.last_history else {},
+                    )
+
+                    if max_inner_iterations is not None and inner_iter + 1 >= max_inner_iterations:
+                        logger.info(f"	Span {start_layer}: reached the cap of {max_inner_iterations} inner iteration(s).")
+                        break
+
+                    # Stop once val acc hasn't beaten the span's best for `patience` iterations in a row
+                    if iters_without_improvement >= patience:
+                        logger.info(f"\tSpan {start_layer}: no improvement for {patience} iteration(s), stopping inner loop.")
+                        break
+
+                    inner_iter += 1
+
+                # Fall back if val acc never exceeded the initial 0.0 (e.g. 0% every inner
+                # iteration), so span-best checkpoints always exist before we try to load them.
+                if not os.path.exists(best_classifier_fname) or not os.path.exists(best_alignment_fname):
+                    logger.warning(
+                        f"\tSpan {start_layer}: validation accuracy never improved past "
+                        f"{best_span_val_acc*100:.2f}%; promoting last working checkpoint as span-best."
+                    )
                     shutil.copy(working_classifier_fname, best_classifier_fname)
                     shutil.copy(working_alignment_fname, best_alignment_fname)
-                else:
-                    iters_without_improvement += 1
 
-                if max_inner_iterations is not None and inner_iter + 1 >= max_inner_iterations:
-                    logger.info(f"	Span {start_layer}: reached the cap of {max_inner_iterations} inner iteration(s).")
-                    break
+                # Load best span checkpoints before evaluation and divergence measurement
+                self.classifier.load_state_dict(torch.load(best_classifier_fname, weights_only=True))
+                self.alignment_model.load_state_dict(torch.load(best_alignment_fname, weights_only=True))
 
-                # Stop once val acc hasn't beaten the span's best for `patience` iterations in a row
-                if iters_without_improvement >= patience:
-                    logger.info(f"\tSpan {start_layer}: no improvement for {patience} iteration(s), stopping inner loop.")
-                    break
+                # Clean up working and pre-span files
+                for f in [working_classifier_fname, working_alignment_fname]:
+                    if os.path.exists(f):
+                        os.remove(f)
 
-                inner_iter += 1
-
-            # Fall back if val acc never exceeded the initial 0.0 (e.g. 0% every inner
-            # iteration), so span-best checkpoints always exist before we try to load them.
-            if not os.path.exists(best_classifier_fname) or not os.path.exists(best_alignment_fname):
-                logger.warning(
-                    f"\tSpan {start_layer}: validation accuracy never improved past "
-                    f"{best_span_val_acc*100:.2f}%; promoting last working checkpoint as span-best."
+                plot_examples(
+                    dataset=self.classifier_dataloaders.val_loader.dataset,
+                    alignment_model=self.alignment_model,
+                    filename=alignment_layer_examples_fname,
+                    device=device
                 )
-                shutil.copy(working_classifier_fname, best_classifier_fname)
-                shutil.copy(working_alignment_fname, best_alignment_fname)
 
-            # Load best span checkpoints before evaluation and divergence measurement
-            self.classifier.load_state_dict(torch.load(best_classifier_fname, weights_only=True))
-            self.alignment_model.load_state_dict(torch.load(best_alignment_fname, weights_only=True))
+                # Divergence after this span's alignment
+                target_target, target_source = self._measure_divergence(
+                    ebsw_plotter, num_layers, device, alignment_model=self.alignment_model
+                )
+                target_target_distances.append(target_target)
+                target_source_distances.append(target_source)
 
-            # Clean up working and pre-span files
-            for f in [working_classifier_fname, working_alignment_fname]:
-                if os.path.exists(f):
-                    os.remove(f)
+                classifier_val_loss, classifier_val_acc = self.classifier_trainer.evaluate_model(device=device)
+                classifier_val_accs.append(classifier_val_acc)
 
-            plot_examples(
-                dataset=self.classifier_dataloaders.val_loader.dataset,
-                alignment_model=self.alignment_model,
-                filename=alignment_layer_examples_fname,
-                device=device
-            )
+                classifier_test_loss, classifier_test_acc = self.classifier_trainer.evaluate_model(device=device, test=True)
+                classifier_test_accs.append(classifier_test_acc)
 
-            # Divergence after this span's alignment
-            target_target, target_source = self._measure_divergence(
-                ebsw_plotter, num_layers, device, alignment_model=self.alignment_model
-            )
-            target_target_distances.append(target_target)
-            target_source_distances.append(target_source)
+                span_records.append({
+                    "start_layer": start_layer,
+                    "layers": layer_set,
+                    "val_acc": classifier_val_acc,
+                    "val_loss": classifier_val_loss,
+                    "test_acc": classifier_test_acc,
+                    "test_loss": classifier_test_loss,
+                    "inner_iterations": inner_records,
+                    "target_target_mean": np.nanmean(target_target, axis=0),
+                    "target_target_std": np.nanstd(target_target, axis=0),
+                    "target_source_aligned_mean": np.nanmean(target_source, axis=0),
+                    "target_source_aligned_std": np.nanstd(target_source, axis=0),
+                })
 
-            classifier_val_loss, classifier_val_acc = self.classifier_trainer.evaluate_model(device=device)
-            classifier_val_accs.append(classifier_val_acc)
+                # Update global best span
+                new_best_span = classifier_val_acc > best_layer_val_acc
+                if new_best_span:
+                    best_layer_val_acc = classifier_val_acc
+                    best_layer_val_loss = classifier_val_loss
+                    best_layer_test_acc = classifier_test_acc
+                    best_layer_test_loss = classifier_test_loss
+                    best_layer = start_layer
 
-            classifier_test_loss, classifier_test_acc = self.classifier_trainer.evaluate_model(device=device, test=True)
-            classifier_test_accs.append(classifier_test_acc)
-
-            span_records.append({
-                "start_layer": start_layer,
-                "layers": layer_set,
-                "val_acc": classifier_val_acc,
-                "val_loss": classifier_val_loss,
-                "test_acc": classifier_test_acc,
-                "test_loss": classifier_test_loss,
-                "inner_iterations": inner_records,
-                "target_target_mean": np.nanmean(target_target, axis=0),
-                "target_target_std": np.nanstd(target_target, axis=0),
-                "target_source_aligned_mean": np.nanmean(target_source, axis=0),
-                "target_source_aligned_std": np.nanstd(target_source, axis=0),
-            })
-
-            # Update global best span
-            if classifier_val_acc > best_layer_val_acc:
-                best_layer_val_acc = classifier_val_acc
-                best_layer_val_loss = classifier_val_loss
-                best_layer_test_acc = classifier_test_acc
-                best_layer_test_loss = classifier_test_loss
-                best_layer = start_layer
+                # per-layer divergence is indexed by layer (0 = first block); compare with `cascade_start` for the unaligned values
+                runlog.event(
+                    "span_end",
+                    val_acc=classifier_val_acc, val_loss=classifier_val_loss,
+                    test_acc=classifier_test_acc, test_loss=classifier_test_loss,
+                    inner_iterations_run=len(inner_records), best_span_val_acc=best_span_val_acc,
+                    target_target_mean=span_records[-1]["target_target_mean"],
+                    target_source_aligned_mean=span_records[-1]["target_source_aligned_mean"],
+                    new_best_span=new_best_span, best_start_layer_so_far=best_layer,
+                    pre_alignment_val_acc=pre_alignment_val_acc, **runlog.cuda_memory(),
+                )
+                logger.info(
+                    f"\tSpan {start_layer} done: val {classifier_val_acc*100:.2f}% (before alignment {pre_alignment_val_acc*100:.2f}%), "
+                    f"test {classifier_test_acc*100:.2f}%, {len(inner_records)} inner iteration(s)" + (" <- best span so far" if new_best_span else "")
+                )
 
         # --- Post-loop: load globally best span ---
+        runlog.event(
+            "cascade_end", best_start_layer=best_layer, best_val_acc=best_layer_val_acc, best_test_acc=best_layer_test_acc,
+            span_val_accs={r["start_layer"]: r["val_acc"] for r in span_records},
+            span_test_accs={r["start_layer"]: r["test_acc"] for r in span_records},
+            pre_alignment_val_acc=pre_alignment_val_acc, pre_alignment_test_acc=pre_alignment_test_acc,
+        )
         logger.info(f"Best Performing Layer Set: {best_layer}-{num_layers-1} : {best_layer_test_loss} | {best_layer_test_acc*100:.4f}")
         classifier_best_fname = os.path.splitext(classifier_fname)[0] + f"-{best_layer}-best.pt"
         alignment_best_fname  = os.path.splitext(alignment_fname)[0]  + f"-{best_layer}-best.pt"

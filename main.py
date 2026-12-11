@@ -19,6 +19,7 @@ import models
 import type_defs
 import samplers
 import estimates
+import runlog
 
 def _seed_worker(worker_id):
     worker_seed = torch.initial_seed() % 2**32
@@ -109,15 +110,14 @@ def main(config_fname, estimate_out):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    # start logging
-    log_location: str = os.path.join(log_folder, f"run_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.log")
+    # start logging: text log + console, and the structured event stream (see runlog.py)
     level: int = logging.DEBUG if CONFIG.verbose else logging.INFO
-
-    logging.basicConfig(
+    runlog.start(
+        run_dir=os.path.join(log_folder, "estimate") if estimate_out else log_folder,  # estimate passes keep out of the real run's stream
+        config=CONFIG.model_dump(),
         level=level,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        filename=log_location,
-        filemode='w'
+        seeds={"rng_seed": RNG},
+        extra_meta={"config_fname": config_fname, "classifier_id": CLASSIFIER_ID},
     )
 
     logger = logging.getLogger(__name__)
@@ -225,6 +225,22 @@ def main(config_fname, estimate_out):
     logger.info(f"\tTest Dataset - Target: {test_ds.get_target_size()}, Source: {test_ds.get_source_size()}")
     logger.info(f"\tValidation Dataset - Target: {val_ds.get_target_size()}, Source: {val_ds.get_source_size()}")
 
+    # what each split holds; the fingerprint changes if the files in it change, so two runs can be checked for the same split
+    def _split_summary(files):
+        return {"n": len(files), "per_class": runlog.class_counts(files), "fingerprint": runlog.paths_fingerprint(files)}
+
+    runlog.event(
+        "data_summary",
+        target=TARGET, source=SOURCE,
+        image_size=CONFIG.dataset.image_size, batch_size=BATCH_SIZE, augment=CONFIG.dataset.augment,
+        paired_source=CONFIG.dataset.paired_source,
+        splits={
+            "train": {"target": _split_summary(target_train_split), "source": _split_summary(source_train_split)},
+            "val": {"target": _split_summary(target_val_split), "source": _split_summary(source_val_split)},
+            "test": {"target": _split_summary(target_test_split), "source": _split_summary(source_test_split)},
+        },
+    )
+
     cls_train_loader = torch.utils.data.DataLoader(
         train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2, drop_last=False, pin_memory=True,
         worker_init_fn=_seed_worker
@@ -315,6 +331,7 @@ def main(config_fname, estimate_out):
     with open(estimate_out or f"{FILE_FOLDER}/gpu_estimations.json", "w") as f:
         json.dump(ESTIMATES, f, indent=2)
     if estimate_out:
+        runlog.finish("estimates_only")
         return
 
     init_plots_file: str = f"{IMAGE_FOLDER}/INIT_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pdf"
@@ -395,16 +412,20 @@ def main(config_fname, estimate_out):
         classifier_weight_decay=CLASSIFIER_WD
     )
 
-    if not os.path.exists(base_model_file):
-        base_model_trainer.classifier_trainer.classification_train_loop(
-            classifier_filename = base_model_file,
-            device=DEVICE,
-            num_epochs=CONFIG.classifier.mixed_num_epochs,
-            target_only=True,
-            use_alignment=False
-        )
-    else:
-        base_model_trainer.classifier.load_state_dict(torch.load(base_model_file))
+    with runlog.scope(role="base", phase="pretrain"):
+        if not os.path.exists(base_model_file):
+            base_model_trainer.classifier_trainer.classification_train_loop(
+                classifier_filename = base_model_file,
+                device=DEVICE,
+                num_epochs=CONFIG.classifier.mixed_num_epochs,
+                target_only=True,
+                use_alignment=False
+            )
+            runlog.event("model_source", source="trained", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
+        else:
+            logger.warning(f"Loading existing base classifier from {base_model_file} instead of training it")
+            base_model_trainer.classifier.load_state_dict(torch.load(base_model_file))
+            runlog.event("model_source", source="loaded", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
 
     logger.info("\nTraining Mixed Model")
     mixed_model_file = f"{MODEL_FOLDER}/mixed_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
@@ -430,16 +451,20 @@ def main(config_fname, estimate_out):
         classifier_weight_decay=CLASSIFIER_WD
     )
 
-    if not os.path.exists(mixed_model_file):
-        mixed_model_trainer.classifier_trainer.classification_train_loop(
-            classifier_filename = mixed_model_file,
-            device=DEVICE,
-            num_epochs=CONFIG.classifier.mixed_num_epochs,
-            target_only=False,
-            use_alignment=False
-        )
-    else:
-        mixed_model_trainer.classifier.load_state_dict(torch.load(mixed_model_file))
+    with runlog.scope(role="mixed", phase="pretrain"):
+        if not os.path.exists(mixed_model_file):
+            mixed_model_trainer.classifier_trainer.classification_train_loop(
+                classifier_filename = mixed_model_file,
+                device=DEVICE,
+                num_epochs=CONFIG.classifier.mixed_num_epochs,
+                target_only=False,
+                use_alignment=False
+            )
+            runlog.event("model_source", source="trained", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
+        else:
+            logger.warning(f"Loading existing mixed classifier from {mixed_model_file} instead of training it")
+            mixed_model_trainer.classifier.load_state_dict(torch.load(mixed_model_file))
+            runlog.event("model_source", source="loaded", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
 
     logger.info("\nTraining Contrastive Model")
     contrast_model_file = f"{MODEL_FOLDER}/contrast_body_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
@@ -467,15 +492,21 @@ def main(config_fname, estimate_out):
     )
 
     best_temp = None
-    if not os.path.exists(contrast_full_model_file):
-        best_temp = contrast_model_trainer.classifier_trainer.contrastive_train_loop(
-            filename = contrast_model_file,
-            device=DEVICE,
-            num_epochs=CONFIG.classifier.contrast_num_epochs,
-            temp_range=[0.05],
-        )
-    else:
-        contrast_model_trainer.classifier.load_state_dict(torch.load(contrast_full_model_file))
+    with runlog.scope(role="contrast", phase="pretrain"):
+        if not os.path.exists(contrast_full_model_file):
+            best_temp = contrast_model_trainer.classifier_trainer.contrastive_train_loop(
+                filename = contrast_model_file,
+                device=DEVICE,
+                num_epochs=CONFIG.classifier.contrast_num_epochs,
+                temp_range=[0.05],
+            )
+            runlog.event("model_source", source="trained", path=contrast_full_model_file,
+                         sha256=runlog.file_sha256(contrast_full_model_file), temperature=best_temp)
+        else:
+            logger.warning(f"Loading existing contrast classifier from {contrast_full_model_file} instead of training it")
+            contrast_model_trainer.classifier.load_state_dict(torch.load(contrast_full_model_file))
+            runlog.event("model_source", source="loaded", path=contrast_full_model_file,
+                         sha256=runlog.file_sha256(contrast_full_model_file))
 
     logger.info("\nGetting Model Accuracy")
     base_model_file = f"{MODEL_FOLDER}/base_classifier_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
@@ -495,6 +526,7 @@ def main(config_fname, estimate_out):
     logger.info(f"Contrastive Model Accuracy: {round(contrast_acc*100, 2)}%")
 
     pre_shiftnet_test_accs = {"base": base_acc, "mixed": mixed_acc, "contrast": contrast_acc}
+    runlog.event("test_accuracy", stage="before_shiftnet", **pre_shiftnet_test_accs)
 
     logger.info("\nGenerating TSNE Plot")
     tsne_plot_file: str = f"{IMAGE_FOLDER}/TSNE_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pdf"
@@ -552,36 +584,38 @@ def main(config_fname, estimate_out):
     mixed_classifier_final_fname = f"{MODEL_FOLDER}/mixed_classifier_FINAL_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
     mixed_examples_final_fname = f"{IMAGE_FOLDER}/mixed_examples_FINAL_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
 
-    mixed_model_trainer.cascading_train_loop(
-        alignment_fname=mixed_unet_final_fname,
-        classifier_fname=mixed_classifier_final_fname,
-        examples_fname=mixed_examples_final_fname,
-        device=DEVICE,
-        num_epochs=CONFIG.unet.num_epochs,
-        patience=CONFIG.unet.patience,
-        improvement_se=CONFIG.unet.improvement_se,
-        alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
-        body_lr_scale=CONFIG.unet.body_lr_scale,
-        max_inner_iterations=CONFIG.unet.max_inner_iterations,
-    )
+    with runlog.scope(role="mixed", phase="cascade"):
+        mixed_model_trainer.cascading_train_loop(
+            alignment_fname=mixed_unet_final_fname,
+            classifier_fname=mixed_classifier_final_fname,
+            examples_fname=mixed_examples_final_fname,
+            device=DEVICE,
+            num_epochs=CONFIG.unet.num_epochs,
+            patience=CONFIG.unet.patience,
+            improvement_se=CONFIG.unet.improvement_se,
+            alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
+            body_lr_scale=CONFIG.unet.body_lr_scale,
+            max_inner_iterations=CONFIG.unet.max_inner_iterations,
+        )
 
     logger.info("Training UNET/Classifier for Contrast Model")
     contrast_unet_final_fname = f"{MODEL_FOLDER}/contrast_unet_FINAL_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
     contrast_classifier_final_fname = f"{MODEL_FOLDER}/contrast_classifier_FINAL_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
     contrast_examples_final_fname = f"{IMAGE_FOLDER}/contrast_examples_FINAL_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pt"
 
-    contrast_model_trainer.cascading_train_loop(
-        alignment_fname=contrast_unet_final_fname,
-        classifier_fname=contrast_classifier_final_fname,
-        examples_fname=contrast_examples_final_fname,
-        device=DEVICE,
-        num_epochs=CONFIG.unet.num_epochs,
-        patience=CONFIG.unet.patience,
-        improvement_se=CONFIG.unet.improvement_se,
-        alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
-        body_lr_scale=CONFIG.unet.body_lr_scale,
-        max_inner_iterations=CONFIG.unet.max_inner_iterations,
-    )
+    with runlog.scope(role="contrast", phase="cascade"):
+        contrast_model_trainer.cascading_train_loop(
+            alignment_fname=contrast_unet_final_fname,
+            classifier_fname=contrast_classifier_final_fname,
+            examples_fname=contrast_examples_final_fname,
+            device=DEVICE,
+            num_epochs=CONFIG.unet.num_epochs,
+            patience=CONFIG.unet.patience,
+            improvement_se=CONFIG.unet.improvement_se,
+            alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
+            body_lr_scale=CONFIG.unet.body_lr_scale,
+            max_inner_iterations=CONFIG.unet.max_inner_iterations,
+        )
 
     logger.info("\nGetting Model Accuracy With UNET Models")
 
@@ -596,6 +630,7 @@ def main(config_fname, estimate_out):
 
     _, contrast_acc = contrast_model_trainer.classifier_trainer.evaluate_model(DEVICE, use_alignment=False, test=True)
     logger.info(f"Contrastive Model Accuracy w/ UNET: {round(contrast_acc*100, 2)}%")
+    runlog.event("test_accuracy", stage="after_shiftnet", base=base_acc, mixed=mixed_acc, contrast=contrast_acc)
 
     logger.info("Generating Image Example Plots")
     mixed_example_file = f"{IMAGE_FOLDER}/mixed_examples_{TARGET}={TARGET_TRAIN_SIZE}+{SOURCE}={SOURCE_TRAIN_SIZE}.pdf"
@@ -705,6 +740,7 @@ def main(config_fname, estimate_out):
         json.dump(trainer._jsonable(results), f, indent=2)
 
     logger.info(f"Finished {CLASSIFIER_ID} Dataset")
+    runlog.finish("completed")
 
 if __name__=="__main__":
     main()
