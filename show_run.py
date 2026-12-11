@@ -106,6 +106,8 @@ def cascade_table(events, role):
 
     print(f"\ncascade: {role}" + (f"   (val before alignment {_pct(start['pre_alignment_val_acc']).strip()}%, "
                                   f"test {_pct(start['pre_alignment_test_acc']).strip()}%, {start['n_val']} val images)" if start else ""))
+    if start and start.get("objective"):
+        print(f"  objective {start['objective']}   body_lr_scale {start.get('body_lr_scale')}   head_fit_blocks {start.get('head_fit_blocks')}")
     print("  span  iters  align-val-loss  head-val-acc   span-val  span-test   d-val   align-s  head-s")
     for e in spans:
         span = e["span"]

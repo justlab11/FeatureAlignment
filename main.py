@@ -21,6 +21,7 @@ import samplers
 import estimates
 import runlog
 import checkpoints
+import objectives
 
 def _seed_worker(worker_id):
     worker_seed = torch.initial_seed() % 2**32
@@ -72,6 +73,7 @@ def main(config_fname, estimate_out):
     SOURCE_TRAIN_SIZE: int = int(CONFIG.dataset.source.train_pct * source_size)
 
     LOSS: str = CONFIG.unet.loss
+    OBJECTIVE = objectives.Objective(divergence=LOSS, output_anchor=CONFIG.unet.output_anchor, layer_weighting=CONFIG.unet.layer_weighting)
     RNG: int = CONFIG.dataset.rng_seed
 
     # Dataset-family-specific classifier optimizer hyperparameters (per paper Appendix Tables 3/4):
@@ -251,7 +253,8 @@ def main(config_fname, estimate_out):
             "train_target": runlog.paths_fingerprint(target_train_split), "train_source": runlog.paths_fingerprint(source_train_split),
             "val_target": runlog.paths_fingerprint(target_val_split), "val_source": runlog.paths_fingerprint(source_val_split),
         },
-        alignment_loss=LOSS, unet_attention=CONFIG.unet.attention, unet_base_channels=CONFIG.unet.base_channels,
+        alignment_loss=LOSS, alignment_output_anchor=CONFIG.unet.output_anchor, alignment_layer_weighting=CONFIG.unet.layer_weighting,
+        unet_attention=CONFIG.unet.attention, unet_base_channels=CONFIG.unet.base_channels,
         unet_noise_channels=CONFIG.unet.noise_channels,
     )
     checkpoints.set_run_meta(**RUN_SETTINGS)
@@ -411,7 +414,7 @@ def main(config_fname, estimate_out):
         return trainer.FullTrainer(
             classifier=helpers.build_classifier(model_name=CONFIG.classifier.model, num_classes=TARGET_NUM_CLASSES, split=CONFIG.classifier.split),
             alignment_model=build_unet(),
-            alignment_loss=LOSS,
+            alignment_loss=OBJECTIVE,
             classifier_dataloaders=cls_dl_set,
             alignment_dataloaders=align_dl_set,
             file_folder=FILE_FOLDER,
@@ -562,6 +565,7 @@ def main(config_fname, estimate_out):
             alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
             body_lr_scale=CONFIG.unet.body_lr_scale,
             max_inner_iterations=CONFIG.unet.max_inner_iterations,
+            head_fit_blocks=CONFIG.unet.head_fit_blocks,
         )
 
     logger.info("Training UNET/Classifier for Contrast Model")
@@ -581,6 +585,7 @@ def main(config_fname, estimate_out):
             alignment_rel_tol=CONFIG.unet.alignment_rel_tol,
             body_lr_scale=CONFIG.unet.body_lr_scale,
             max_inner_iterations=CONFIG.unet.max_inner_iterations,
+            head_fit_blocks=CONFIG.unet.head_fit_blocks,
         )
 
     logger.info("\nGetting Model Accuracy With UNET Models")

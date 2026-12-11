@@ -18,6 +18,7 @@ from losses import supervised_contrastive_loss, ISEBSW, mmdfuse, fully_supervise
 from datasets import CombinedDataset
 from type_defs import DataLoaderSet
 from helpers import compute_layer_loss
+import objectives
 import runlog
 import checkpoints
 from plotters import plot_examples, EBSW_Plotter, divergence_plots, gap_closed_heatmap, span_accuracy_plot
@@ -407,8 +408,8 @@ class ClassifierTrainer:
         """
 
         if body_lr_scale > 0 and not self.classifier.freeze_body:
-            body = [p for n, p in self.classifier.named_parameters() if "fc" not in n]
-            head = [p for n, p in self.classifier.named_parameters() if "fc" in n]
+            body = [p for p in self.classifier.body_parameters() if p.requires_grad]
+            head = list(self.classifier.head_parameters())
             param_groups = [{"params": body, "lr": self.lr * body_lr_scale}, {"params": head, "lr": self.lr}]
         else:
             param_groups = self.classifier.parameters()
@@ -560,6 +561,7 @@ class AlignmentTrainer:
         criterion (callable): The loss function used for alignment.
     """
     def __init__(self, classifier, alignment_model, dataloaders: DataLoaderSet, alignment_loss):
+        # `alignment_loss` is an objectives.Objective, or the name of a divergence (everything else at its default)
         self.classifier = classifier
         self.alignment_model = alignment_model
 
@@ -567,12 +569,9 @@ class AlignmentTrainer:
         self.test_loader: DataLoader= dataloaders.test_loader
         self.val_loader: DataLoader = dataloaders.val_loader
 
-        if alignment_loss == "ebsw":
-            self.criterion = ISEBSW
-        elif alignment_loss == "mmdfuse":
-            self.criterion = mmdfuse
-        else:
-            raise ValueError(f"Unknown alignment_loss: {alignment_loss}")
+        self.objective: objectives.Objective = (
+            alignment_loss if isinstance(alignment_loss, objectives.Objective) else objectives.Objective(divergence=alignment_loss)
+        )
 
         # per-epoch losses of the most recent cascade_alignment_train_loop call
         self.last_history: list = []
@@ -596,7 +595,7 @@ class AlignmentTrainer:
         """
         checkpoints.save(self.alignment_model, alignment_fname, kind="alignment", epoch=0, layers=layers, num_epochs=epochs, untrained=True)
         
-        criterion = self.criterion
+        objective = self.objective
         self.alignment_model.to(device)
         self.classifier.to(device)
 
@@ -618,7 +617,7 @@ class AlignmentTrainer:
 
         runlog.event(
             "alignment_fit_start",
-            layers=layers, epochs=epochs, rel_tol=rel_tol, lr=3e-4, max_grad_norm=max_norm,
+            layers=layers, epochs=epochs, rel_tol=rel_tol, lr=3e-4, max_grad_norm=max_norm, **objective.describe(),
             n_train_batches=len(self.train_loader), n_val_batches=len(self.val_loader),
             alignment_params=sum(p.numel() for p in self.alignment_model.parameters()),
         )
@@ -645,10 +644,7 @@ class AlignmentTrainer:
                     target_reps = self.classifier(target_samples)
                 source_reps = self.classifier(alignment_output)
 
-                loss = sum(
-                    compute_layer_loss(target_reps, source_reps, labels, layer, criterion, device)
-                    for layer in layers
-                )
+                loss = objective(target_reps, source_reps, labels, layers, device)
 
                 # loss += 0.05 * torch.nn.MSELoss()(target_samples, target_reps[-1])
 
@@ -710,10 +706,7 @@ class AlignmentTrainer:
                         target_reps = self.classifier(target_samples)
                         source_reps = self.classifier(alignment_output)
 
-                        loss = sum(
-                            compute_layer_loss(target_reps, source_reps, labels, layer, criterion, device)
-                            for layer in layers
-                        )
+                        loss = objective(target_reps, source_reps, labels, layers, device)
 
                     val_loss += loss.item()
             random.setstate(py_rng_state)
@@ -777,7 +770,10 @@ class FullTrainer:
         """
         self.classifier: nn.Module = classifier
         self.alignment_model: nn.Module = alignment_model
-        self.alignment_loss: str = alignment_loss
+        self.objective: objectives.Objective = (
+            alignment_loss if isinstance(alignment_loss, objectives.Objective) else objectives.Objective(divergence=alignment_loss)
+        )
+        self.alignment_loss: str = self.objective.divergence
         self.classifier_dataloaders: DataLoaderSet = classifier_dataloaders
         self.alignment_dataloaders: DataLoaderSet = alignment_dataloaders
         self.file_folder: str = file_folder
@@ -797,7 +793,7 @@ class FullTrainer:
             classifier=self.classifier,
             alignment_model=self.alignment_model,
             dataloaders=self.alignment_dataloaders,
-            alignment_loss=self.alignment_loss
+            alignment_loss=self.objective
         )
 
     def _measure_divergence(self, ebsw_plotter: EBSW_Plotter, num_layers: int, device, alignment_model=None):
@@ -817,17 +813,16 @@ class FullTrainer:
             alignment_model=alignment_model,
         )
 
-        if self.alignment_loss == "ebsw":
-            target_target = ebsw_plotter.run_isebsw(target_only=True, num_projections=256, **common)
-            target_source = ebsw_plotter.run_isebsw(target_only=False, num_projections=256, **common)
-        else:
-            target_target = ebsw_plotter.run_mmdfuse(target_only=True, **common)
-            target_source = ebsw_plotter.run_mmdfuse(target_only=False, **common)
+        target_target = ebsw_plotter.run_divergence(self.objective.divergence, target_only=True, **common)
+        target_source = ebsw_plotter.run_divergence(self.objective.divergence, target_only=False, **common)
 
         return target_target, target_source
 
     def cascading_train_loop(self, classifier_fname, alignment_fname, examples_fname, device, num_epochs=100, patience=2,
-                           improvement_se=1.0, alignment_rel_tol=1e-3, body_lr_scale=0.0, max_inner_iterations=None):
+                           improvement_se=1.0, alignment_rel_tol=1e-3, body_lr_scale=0.0, max_inner_iterations=None,
+                           head_fit_blocks=None):
+        if head_fit_blocks is not None and not hasattr(self.classifier, "blocks"):
+            raise ValueError("unet.head_fit_blocks needs classifier.split = blocks (a network cut into blocks)")
         num_layers = self.classifier.get_num_layers()
         n_val = len(self.classifier_dataloaders.val_loader.dataset)
         layers = [i for i in range(num_layers)]
@@ -880,6 +875,7 @@ class FullTrainer:
             "cascade_start",
             num_layers=num_layers, num_epochs=num_epochs, patience=patience, improvement_se=improvement_se,
             alignment_rel_tol=alignment_rel_tol, body_lr_scale=body_lr_scale, max_inner_iterations=max_inner_iterations,
+            head_fit_blocks=head_fit_blocks, objective=self.objective.describe(),
             n_val=n_val, pre_alignment_val_acc=pre_alignment_val_acc, pre_alignment_test_acc=pre_alignment_test_acc,
             target_target_mean=np.nanmean(target_target, axis=0), target_source_mean=np.nanmean(target_source, axis=0),
         )
@@ -942,6 +938,7 @@ class FullTrainer:
                     # trains at that fraction of the lr, with BatchNorm stats kept fixed)
                     self.classifier.train()
                     self.classifier.set_freeze_head(False)
+                    self.classifier.trainable_tail = head_fit_blocks  # None: the whole body (when it trains at all)
                     self.classifier.set_freeze_body(body_lr_scale <= 0)
                     self.classifier_trainer.keep_batchnorm_eval = body_lr_scale > 0
 

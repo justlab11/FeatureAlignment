@@ -467,6 +467,12 @@ class DynamicResNet(nn.Module):
 
     def get_body_output_size(self):
         return self.body_output_size
+
+    def body_parameters(self):
+        return [p for n, p in self.model.named_parameters() if not n.startswith("fc.")]
+
+    def head_parameters(self):
+        return list(self.model.fc.parameters())
     
     def reset_parameters(self):
         for module in self.model.modules():
@@ -1134,6 +1140,12 @@ class DynamicVGGBlockwise(nn.Module):
         # 5 conv blocks + classifier + head = 7
         return 7
     
+    def body_parameters(self):
+        return [p for n, p in self.named_parameters() if not n.startswith("head.")]
+
+    def head_parameters(self):
+        return list(self.head.parameters())
+
     def get_body_output_size(self):
         for layer in reversed(self.classifier):
             if isinstance(layer, nn.Linear):

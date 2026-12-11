@@ -45,6 +45,7 @@ class BlockNet(nn.Module):
         self.blocks = nn.ModuleList(blocks)
         self.freeze_head = False
         self.freeze_body = False
+        self.trainable_tail: int | None = None  # when the body trains: only this many of its last blocks (None = all)
         self._body_output_size = self._find_out_features(blocks[-1])
 
     @staticmethod
@@ -73,9 +74,17 @@ class BlockNet(nn.Module):
         if freeze and self.freeze_head:
             raise ValueError("Cannot freeze both head and body simultaneously.")
         self.freeze_body = freeze
-        for block in self.body:
+        n_body = len(self.body)
+        first_trainable = 0 if self.trainable_tail is None else max(0, n_body - self.trainable_tail)
+        for i, block in enumerate(self.body):
             for p in block.parameters():
-                p.requires_grad = not freeze
+                p.requires_grad = (not freeze) and i >= first_trainable
+
+    def body_parameters(self):
+        return [p for block in self.body for p in block.parameters()]
+
+    def head_parameters(self):
+        return list(self.head.parameters())
 
     def get_body_output_size(self) -> int:
         return self._body_output_size

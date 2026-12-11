@@ -55,6 +55,12 @@ class UNetConfig(BaseModel):
     improvement_se: float = 1.0  # a gain counts only if above this many standard errors of the val accuracy
     alignment_rel_tol: float = 1e-3  # a new best alignment val loss must be this fraction lower than the last best
     body_lr_scale: float = 0.0  # 0 keeps the classifier body frozen in head fine-tuning; >0 trains it at this fraction of the lr
+    # what the alignment minimizes besides `loss` (the divergence): see objectives.py for the options
+    output_anchor: str = "onehot"  # what the logits are compared against (the target side of the last layer)
+    layer_weighting: str = "sum"  # how a span's per-layer losses combine: "sum" or "mean"
+    # head fine-tuning trains only the last N body blocks (plus the head) when body_lr_scale > 0; None = the whole body.
+    # Needs classifier.split = blocks
+    head_fit_blocks: int | None = None
     max_inner_iterations: int | None = None  # cap on align/classify iterations per span; 1 drops the inner loop
 
 class Config(BaseModel):

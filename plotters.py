@@ -329,6 +329,15 @@ class EBSW_Plotter:
 
         return results
 
+    def run_divergence(self, name, model, dataloader, layers, device, target_only=True, alignment_model=None):
+        """Layerwise divergence with any divergence registered in objectives.py (see `_run_divergence`)."""
+        import objectives
+        measure = objectives.DIVERGENCES[name].measure
+        return self._run_divergence(
+            lambda target_flat, source_flat: measure(target_flat, source_flat, device),
+            model, dataloader, layers, device, target_only, alignment_model,
+        )
+
     def run_isebsw(
         self, model, dataloader, layers, device, target_only=True, alignment_model=None, num_projections=128
     ):
@@ -378,10 +387,7 @@ class EBSW_Plotter:
         Plots the layerwise divergence for Target/Target (reference), Target/Source and, if
         `alignment_models` is given, Target/Aligned-Source for each of the base, mixed and contrast models.
         """
-        if loss == "ebsw":
-            measure = lambda **kwargs: self.run_isebsw(num_projections=num_projections, **kwargs)
-        else:
-            measure = self.run_mmdfuse
+        measure = lambda **kwargs: self.run_divergence(loss, **kwargs)
 
         include_alignment = alignment_models is not None
         categories = ['base', 'mixed', 'contrast']
