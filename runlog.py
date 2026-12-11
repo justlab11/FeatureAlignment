@@ -89,7 +89,8 @@ def class_counts(paths) -> dict:
 
 def _git(*args) -> str | None:
     try:
-        out = subprocess.run(["git", *args], capture_output=True, text=True, timeout=10)
+        # ask about the repo this code lives in, whatever directory the run was started from
+        out = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), *args], capture_output=True, text=True, timeout=10)
         return out.stdout.strip() if out.returncode == 0 else None
     except Exception:
         return None

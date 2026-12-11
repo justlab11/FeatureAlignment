@@ -20,6 +20,7 @@ import type_defs
 import samplers
 import estimates
 import runlog
+import checkpoints
 
 def _seed_worker(worker_id):
     worker_seed = torch.initial_seed() % 2**32
@@ -241,6 +242,22 @@ def main(config_fname, estimate_out):
         },
     )
 
+    # every checkpoint saved from here on records these, and loading a finished model checks them against the current run
+    RUN_SETTINGS = dict(
+        target=TARGET, source=SOURCE, image_size=CONFIG.dataset.image_size, augment=CONFIG.dataset.augment,
+        paired_source=CONFIG.dataset.paired_source, batch_size=BATCH_SIZE, rng_seed=RNG,
+        classifier_model=CONFIG.classifier.model, num_classes=TARGET_NUM_CLASSES, lr=CLASSIFIER_LR, weight_decay=CLASSIFIER_WD,
+        split_fingerprints={
+            "train_target": runlog.paths_fingerprint(target_train_split), "train_source": runlog.paths_fingerprint(source_train_split),
+            "val_target": runlog.paths_fingerprint(target_val_split), "val_source": runlog.paths_fingerprint(source_val_split),
+        },
+        alignment_loss=LOSS, unet_attention=CONFIG.unet.attention, unet_base_channels=CONFIG.unet.base_channels,
+        unet_noise_channels=CONFIG.unet.noise_channels,
+    )
+    checkpoints.set_run_meta(**RUN_SETTINGS)
+    # fields compared when a finished classifier is loaded instead of trained (the alignment ones do not apply to it)
+    CLASSIFIER_CHECK = {k: v for k, v in RUN_SETTINGS.items() if not k.startswith(("unet_", "alignment_"))}
+
     cls_train_loader = torch.utils.data.DataLoader(
         train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=2, drop_last=False, pin_memory=True,
         worker_init_fn=_seed_worker
@@ -424,7 +441,8 @@ def main(config_fname, estimate_out):
             runlog.event("model_source", source="trained", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
         else:
             logger.warning(f"Loading existing base classifier from {base_model_file} instead of training it")
-            base_model_trainer.classifier.load_state_dict(torch.load(base_model_file))
+            checkpoints.load(base_model_trainer.classifier, base_model_file, what="base classifier", strict=CONFIG.classifier.strict_checkpoints,
+                             expect={**CLASSIFIER_CHECK, "role": "base", "target_only": True, "num_epochs": CONFIG.classifier.mixed_num_epochs})
             runlog.event("model_source", source="loaded", path=base_model_file, sha256=runlog.file_sha256(base_model_file))
 
     logger.info("\nTraining Mixed Model")
@@ -463,7 +481,8 @@ def main(config_fname, estimate_out):
             runlog.event("model_source", source="trained", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
         else:
             logger.warning(f"Loading existing mixed classifier from {mixed_model_file} instead of training it")
-            mixed_model_trainer.classifier.load_state_dict(torch.load(mixed_model_file))
+            checkpoints.load(mixed_model_trainer.classifier, mixed_model_file, what="mixed classifier", strict=CONFIG.classifier.strict_checkpoints,
+                             expect={**CLASSIFIER_CHECK, "role": "mixed", "target_only": False, "num_epochs": CONFIG.classifier.mixed_num_epochs})
             runlog.event("model_source", source="loaded", path=mixed_model_file, sha256=runlog.file_sha256(mixed_model_file))
 
     logger.info("\nTraining Contrastive Model")
@@ -504,7 +523,8 @@ def main(config_fname, estimate_out):
                          sha256=runlog.file_sha256(contrast_full_model_file), temperature=best_temp)
         else:
             logger.warning(f"Loading existing contrast classifier from {contrast_full_model_file} instead of training it")
-            contrast_model_trainer.classifier.load_state_dict(torch.load(contrast_full_model_file))
+            checkpoints.load(contrast_model_trainer.classifier, contrast_full_model_file, what="contrast classifier", strict=CONFIG.classifier.strict_checkpoints,
+                             expect={**CLASSIFIER_CHECK, "role": "contrast", "target_only": False, "num_epochs": CONFIG.classifier.contrast_num_epochs})
             runlog.event("model_source", source="loaded", path=contrast_full_model_file,
                          sha256=runlog.file_sha256(contrast_full_model_file))
 

@@ -1,4 +1,5 @@
 import torch
+import checkpoints
 import numpy as np
 import logging
 from sklearn.manifold import TSNE
@@ -817,7 +818,7 @@ def incremental_sample_plots(dataloader, unet_fname_set: List[str], device, outp
         unet = build_unet()
 
         unet.to(device)
-        unet.load_state_dict(torch.load(unet_fname, weights_only=True))
+        unet.load_state_dict(checkpoints.read_state_dict(unet_fname))
 
         unet.eval()
         with torch.no_grad():

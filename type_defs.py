@@ -36,6 +36,8 @@ class ClassifierConfig(BaseModel):
     mixed_num_epochs: int
     contrast_num_epochs: int
     train_baseline: bool
+    # a saved classifier made with other settings than this run's is a warning by default; True makes it an error
+    strict_checkpoints: bool = False
 
 class UNetConfig(BaseModel):
     loss: str

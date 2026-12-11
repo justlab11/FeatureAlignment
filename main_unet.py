@@ -1,4 +1,5 @@
 import torch
+import checkpoints
 from torchvision import transforms
 from torch.utils.data import DataLoader, Subset
 import numpy as np
@@ -183,21 +184,21 @@ base_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-base_model.load_state_dict(torch.load(base_model_file, weights_only=True))
+base_model.load_state_dict(checkpoints.read_state_dict(base_model_file))
 base_model_trainer.classifier = base_model
 
 mixed_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-mixed_model.load_state_dict(torch.load(mixed_model_file, weights_only=True))
+mixed_model.load_state_dict(checkpoints.read_state_dict(mixed_model_file))
 mixed_model_trainer.classifier = mixed_model
 
 contrast_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-contrast_model.load_state_dict(torch.load(contrast_model_file, weights_only=True))
+contrast_model.load_state_dict(checkpoints.read_state_dict(contrast_model_file))
 contrast_model_trainer.classifier = contrast_model
 
 base_acc = base_model_trainer.evaluate_model(DEVICE)
@@ -298,15 +299,15 @@ contrast_model_trainer.unet_train_loop(
 logger.info("Getting Model + UNET (WS) Accuracy")
 
 base_unet = CustomUNET()
-base_unet.load_state_dict(torch.load(base_unet_ws_fname, weights_only=True))
+base_unet.load_state_dict(checkpoints.read_state_dict(base_unet_ws_fname))
 base_model_trainer.unet = base_unet
 
 mixed_unet = CustomUNET()
-mixed_unet.load_state_dict(torch.load(mixed_unet_ws_fname, weights_only=True))
+mixed_unet.load_state_dict(checkpoints.read_state_dict(mixed_unet_ws_fname))
 mixed_model_trainer.unet = mixed_unet
 
 contrast_unet = CustomUNET()
-contrast_unet.load_state_dict(torch.load(contrast_unet_ws_fname, weights_only=True))
+contrast_unet.load_state_dict(checkpoints.read_state_dict(contrast_unet_ws_fname))
 contrast_model_trainer.unet = contrast_unet
 
 base_acc = base_model_trainer.evaluate_model(DEVICE)
@@ -419,34 +420,34 @@ base_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-base_model.load_state_dict(torch.load(base_classifier_final_fname, weights_only=True))
+base_model.load_state_dict(checkpoints.read_state_dict(base_classifier_final_fname))
 base_model_trainer.classifier = base_model
 
 mixed_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-mixed_model.load_state_dict(torch.load(mixed_classifier_final_fname, weights_only=True))
+mixed_model.load_state_dict(checkpoints.read_state_dict(mixed_classifier_final_fname))
 mixed_model_trainer.classifier = mixed_model
 
 contrast_model = DynamicResNet(
     resnet_type='resnet9',
     num_classes=10
 )
-contrast_model.load_state_dict(torch.load(contrast_classifier_final_fname, weights_only=True))
+contrast_model.load_state_dict(checkpoints.read_state_dict(contrast_classifier_final_fname))
 contrast_model_trainer.classifier = contrast_model
 
 base_unet = CustomUNET()
-base_unet.load_state_dict(torch.load(base_unet_final_fname, weights_only=True))
+base_unet.load_state_dict(checkpoints.read_state_dict(base_unet_final_fname))
 base_model_trainer.unet = base_unet
 
 mixed_unet = CustomUNET()
-mixed_unet.load_state_dict(torch.load(mixed_unet_final_fname, weights_only=True))
+mixed_unet.load_state_dict(checkpoints.read_state_dict(mixed_unet_final_fname))
 mixed_model_trainer.unet = mixed_unet
 
 
 contrast_unet = CustomUNET()
-contrast_unet.load_state_dict(torch.load(contrast_unet_final_fname, weights_only=True))
+contrast_unet.load_state_dict(checkpoints.read_state_dict(contrast_unet_final_fname))
 contrast_model_trainer.unet = contrast_unet
 
 base_acc = base_model_trainer.evaluate_model(DEVICE)

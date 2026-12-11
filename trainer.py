@@ -19,6 +19,7 @@ from datasets import CombinedDataset
 from type_defs import DataLoaderSet
 from helpers import compute_layer_loss
 import runlog
+import checkpoints
 from plotters import plot_examples, EBSW_Plotter, divergence_plots, gap_closed_heatmap, span_accuracy_plot
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,9 @@ class ClassifierTrainer:
         )
         self.criterion = nn.CrossEntropyLoss()
 
+        # per-example predictions of the most recent evaluation on target samples (loader order), for paired comparisons
+        self.last_eval: dict = {"pred": None, "label": None}
+
         # per-epoch metrics of the most recent classification_train_loop call
         self.last_history: list = []
         self.last_domain_acc: dict = {"target": None, "source": None}
@@ -126,6 +130,7 @@ class ClassifierTrainer:
         total = 0
         target_correct = 0
         source_correct = 0
+        eval_pred, eval_label = [], []
 
         for target_samples, source_samples, labels in dataloader:
             labels = labels.long()
@@ -147,6 +152,9 @@ class ClassifierTrainer:
                     total += labels.size(0)
                     correct += predicted.eq(labels).sum().item()
                     target_correct += predicted.eq(labels).sum().item()
+                    if not train:
+                        eval_pred.append(predicted.cpu())
+                        eval_label.append(labels.cpu())
                 
                 else:
                     if use_alignment:
@@ -174,6 +182,9 @@ class ClassifierTrainer:
         
         epoch_loss = running_loss / len(dataloader)
         epoch_accuracy = correct / total
+
+        if eval_pred:
+            self.last_eval = {"pred": torch.cat(eval_pred).numpy(), "label": torch.cat(eval_label).numpy()}
 
         # accuracy per domain of this epoch; the pooled number above is half source when training on both
         n_each = total if target_only else total // 2
@@ -308,7 +319,8 @@ class ClassifierTrainer:
                 if new_best:
                     best_val_loss = val_loss
                     best_temp = temp
-                    torch.save(self.classifier.state_dict(), classifier_filename)
+                    checkpoints.save(self.classifier, classifier_filename, kind="contrastive_body", epoch=epoch + 1,
+                                     val_loss=val_loss, temperature=temp, num_epochs=num_epochs)
 
         # Fall back if validation loss never improved (e.g. NaN every epoch), so
         # downstream code always has a saved checkpoint and a real temperature to report.
@@ -319,7 +331,8 @@ class ClassifierTrainer:
             )
             best_temp = temp_range[-1]
             best_val_loss = val_loss
-            torch.save(self.classifier.state_dict(), classifier_filename)
+            checkpoints.save(self.classifier, classifier_filename, kind="contrastive_body", fallback=True, temperature=best_temp,
+                             num_epochs=num_epochs)
 
         return best_temp, best_val_loss
 
@@ -357,7 +370,7 @@ class ClassifierTrainer:
             logger.info(f"\tBest temperature: {best_temp:.4f}, Best validation loss: {best_val_loss:.4f}")
         
         # Load the best model
-        self.classifier.load_state_dict(torch.load(filename, weights_only=True))
+        checkpoints.load(self.classifier, filename)
         
         # Step 2: Freeze body and train head
         self.classifier.set_freeze_head(False)
@@ -414,6 +427,7 @@ class ClassifierTrainer:
         best_val_loss = 1e7
         self.last_history = []
         n_val = len(self.val_loader.dataset)
+        saved_this_fit = False  # a checkpoint left by an earlier run must not stand in for "no epoch improved"
 
         runlog.event(
             "classifier_fit_start",
@@ -470,21 +484,24 @@ class ClassifierTrainer:
                 log_message += " <- New Best"
                 best_val_acc = val_acc
                 best_val_loss = val_loss
-                torch.save(self.classifier.state_dict(), classifier_filename)
+                saved_this_fit = True
+                checkpoints.save(self.classifier, classifier_filename, kind="classifier", epoch=epoch + 1, val_acc=val_acc,
+                                 val_loss=val_loss, num_epochs=num_epochs, target_only=target_only, use_alignment=use_alignment)
 
             logger.info(log_message)
             runlog.event("classifier_epoch", **self.last_history[-1], new_best=new_best, best_val_acc=best_val_acc)
 
         # Fall back if val_acc never exceeded the initial best (e.g. 0% every epoch),
         # so a checkpoint always exists and downstream load_state_dict doesn't crash.
-        if not os.path.exists(classifier_filename):
+        if not saved_this_fit:
             logger.warning(
                 f"\tValidation accuracy never improved past {best_val_acc*100:.2f}%; "
                 "saving final-epoch classifier state as fallback checkpoint."
             )
-            torch.save(self.classifier.state_dict(), classifier_filename)
+            checkpoints.save(self.classifier, classifier_filename, kind="classifier", fallback=True, num_epochs=num_epochs,
+                             target_only=target_only, use_alignment=use_alignment)
 
-        self.classifier.load_state_dict(torch.load(classifier_filename, weights_only=True))
+        checkpoints.load(self.classifier, classifier_filename)
         runlog.event("classifier_fit_end", best_val_acc=best_val_acc, best_val_loss=best_val_loss, checkpoint=classifier_filename)
 
         return best_val_acc
@@ -577,7 +594,7 @@ class AlignmentTrainer:
         Returns:
             float: The best validation loss achieved during training.
         """
-        torch.save(self.alignment_model.state_dict(), alignment_fname)
+        checkpoints.save(self.alignment_model, alignment_fname, kind="alignment", epoch=0, layers=layers, num_epochs=epochs, untrained=True)
         
         criterion = self.criterion
         self.alignment_model.to(device)
@@ -713,7 +730,8 @@ class AlignmentTrainer:
             if new_best:
                 log_message += " <- New Best"
                 best_val = val_loss
-                torch.save(self.alignment_model.state_dict(), alignment_fname)
+                checkpoints.save(self.alignment_model, alignment_fname, kind="alignment", epoch=epoch + 1, val_loss=val_loss,
+                                 layers=layers, num_epochs=epochs)
 
             logger.info(log_message)
             runlog.event(
@@ -723,7 +741,7 @@ class AlignmentTrainer:
                 seconds=round(time.time() - epoch_started, 2),
             )
 
-        self.alignment_model.load_state_dict(torch.load(alignment_fname, weights_only=True))
+        checkpoints.load(self.alignment_model, alignment_fname)
         runlog.event("alignment_fit_end", best_val_loss=best_val, epochs_run=len(self.last_history), checkpoint=alignment_fname)
 
         return best_val
@@ -816,11 +834,11 @@ class FullTrainer:
 
         # Save the fixed pre-trained starting point for the classifier
         pretrained_fname = os.path.splitext(classifier_fname)[0] + "-pretrained.pt"
-        torch.save(self.classifier.state_dict(), pretrained_fname)
+        checkpoints.save(self.classifier, pretrained_fname, kind="cascade_start_classifier")
 
         # Fixed starting point for the alignment model so every span is trained independently
         initial_alignment_fname = os.path.splitext(alignment_fname)[0] + "-initial.pt"
-        torch.save(self.alignment_model.state_dict(), initial_alignment_fname)
+        checkpoints.save(self.alignment_model, initial_alignment_fname, kind="cascade_initial_unet")
 
         best_layer_val_acc = -1  # below any accuracy, so the first span is always eligible
         best_layer_val_loss = 1e7
@@ -839,9 +857,20 @@ class FullTrainer:
             batch_size=self.classifier_dataloaders.train_loader.batch_size
         )
 
+        # Per-example predictions on the target validation / test images, so spans can be compared on the same images
+        # (e.g. a paired test) after the run; `eval_samples` holds the image paths in the same order.
+        predictions_fname = os.path.join(self.file_folder, f"{self.classifier_name}-predictions.npz")
+        predictions = {}
+        sample_paths = {
+            split: np.array([path for path, _ in loader.dataset.target_samples])
+            for split, loader in (("val", self.classifier_dataloaders.val_loader), ("test", self.classifier_dataloaders.test_loader))
+        }
+
         # Accuracy and divergence before any alignment (row 0 of the distance arrays)
         _, pre_alignment_val_acc = self.classifier_trainer.evaluate_model(device=device)
+        predictions["val_pre"], predictions["label_val"] = self.classifier_trainer.last_eval["pred"], self.classifier_trainer.last_eval["label"]
         _, pre_alignment_test_acc = self.classifier_trainer.evaluate_model(device=device, test=True)
+        predictions["test_pre"], predictions["label_test"] = self.classifier_trainer.last_eval["pred"], self.classifier_trainer.last_eval["label"]
 
         target_target, target_source = self._measure_divergence(ebsw_plotter, num_layers, device, alignment_model=None)
         target_target_distances.append(target_target)
@@ -870,14 +899,21 @@ class FullTrainer:
                 alignment_layer_examples_fname = os.path.splitext(examples_fname)[0] + f"-{start_layer}.pdf"
 
                 # Reset classifier to fixed pre-trained starting point for this span
-                self.classifier.load_state_dict(torch.load(pretrained_fname, weights_only=True))
+                checkpoints.load(self.classifier, pretrained_fname)
 
                 # Reset the alignment model to its initial state for this span
-                self.alignment_model.load_state_dict(torch.load(initial_alignment_fname, weights_only=True))
+                checkpoints.load(self.alignment_model, initial_alignment_fname)
 
                 best_span_val_acc = 0.0
                 iters_without_improvement = 0
                 inner_records = []
+                promoted = False  # whether this span wrote its own span-best files
+
+                # files left by an earlier run must not be mistaken for this span's results
+                for stale in (working_classifier_fname, working_alignment_fname, best_classifier_fname, best_alignment_fname):
+                    if os.path.exists(stale):
+                        logger.warning(f"Span {start_layer}: removing leftover checkpoint from an earlier run: {stale}")
+                        os.remove(stale)
 
                 inner_iter = 0
                 while True:
@@ -900,9 +936,7 @@ class FullTrainer:
                     alignment_history = list(self.alignment_trainer.last_history)
 
                     # Load the best alignment weights from this alignment run
-                    self.alignment_model.load_state_dict(
-                        torch.load(working_alignment_fname, weights_only=True)
-                    )
+                    checkpoints.load(self.alignment_model, working_alignment_fname)
 
                     # Step 2: Fine-tune the classifier head; the body stays frozen unless body_lr_scale > 0 (then it
                     # trains at that fraction of the lr, with BatchNorm stats kept fixed)
@@ -921,9 +955,7 @@ class FullTrainer:
                             body_lr_scale=body_lr_scale,
                         )
                     # Load best classifier weights from this finetuning run
-                    self.classifier.load_state_dict(
-                        torch.load(working_classifier_fname, weights_only=True)
-                    )
+                    checkpoints.load(self.classifier, working_classifier_fname)
 
                     # Evaluate on validation set
                     val_loss, val_acc = self.classifier_trainer.evaluate_model(device=device)
@@ -948,6 +980,7 @@ class FullTrainer:
                         # Promote working checkpoints to span-best
                         shutil.copy(working_classifier_fname, best_classifier_fname)
                         shutil.copy(working_alignment_fname, best_alignment_fname)
+                        promoted = True
                     else:
                         iters_without_improvement += 1
 
@@ -976,7 +1009,7 @@ class FullTrainer:
 
                 # Fall back if val acc never exceeded the initial 0.0 (e.g. 0% every inner
                 # iteration), so span-best checkpoints always exist before we try to load them.
-                if not os.path.exists(best_classifier_fname) or not os.path.exists(best_alignment_fname):
+                if not promoted:
                     logger.warning(
                         f"\tSpan {start_layer}: validation accuracy never improved past "
                         f"{best_span_val_acc*100:.2f}%; promoting last working checkpoint as span-best."
@@ -985,8 +1018,8 @@ class FullTrainer:
                     shutil.copy(working_alignment_fname, best_alignment_fname)
 
                 # Load best span checkpoints before evaluation and divergence measurement
-                self.classifier.load_state_dict(torch.load(best_classifier_fname, weights_only=True))
-                self.alignment_model.load_state_dict(torch.load(best_alignment_fname, weights_only=True))
+                checkpoints.load(self.classifier, best_classifier_fname)
+                checkpoints.load(self.alignment_model, best_alignment_fname)
 
                 # Clean up working and pre-span files
                 for f in [working_classifier_fname, working_alignment_fname]:
@@ -1009,9 +1042,14 @@ class FullTrainer:
 
                 classifier_val_loss, classifier_val_acc = self.classifier_trainer.evaluate_model(device=device)
                 classifier_val_accs.append(classifier_val_acc)
+                predictions[f"val_span{start_layer}"] = self.classifier_trainer.last_eval["pred"]
 
                 classifier_test_loss, classifier_test_acc = self.classifier_trainer.evaluate_model(device=device, test=True)
                 classifier_test_accs.append(classifier_test_acc)
+                predictions[f"test_span{start_layer}"] = self.classifier_trainer.last_eval["pred"]
+
+                # rewritten after every span so a crash keeps what has finished
+                np.savez(predictions_fname, val_paths=sample_paths["val"], test_paths=sample_paths["test"], **predictions)
 
                 span_records.append({
                     "start_layer": start_layer,
@@ -1054,7 +1092,7 @@ class FullTrainer:
 
         # --- Post-loop: load globally best span ---
         runlog.event(
-            "cascade_end", best_start_layer=best_layer, best_val_acc=best_layer_val_acc, best_test_acc=best_layer_test_acc,
+            "cascade_end", predictions_file=predictions_fname, best_start_layer=best_layer, best_val_acc=best_layer_val_acc, best_test_acc=best_layer_test_acc,
             span_val_accs={r["start_layer"]: r["val_acc"] for r in span_records},
             span_test_accs={r["start_layer"]: r["test_acc"] for r in span_records},
             pre_alignment_val_acc=pre_alignment_val_acc, pre_alignment_test_acc=pre_alignment_test_acc,
@@ -1063,8 +1101,8 @@ class FullTrainer:
         classifier_best_fname = os.path.splitext(classifier_fname)[0] + f"-{best_layer}-best.pt"
         alignment_best_fname  = os.path.splitext(alignment_fname)[0]  + f"-{best_layer}-best.pt"
 
-        self.classifier.load_state_dict(torch.load(classifier_best_fname, weights_only=True))
-        self.alignment_model.load_state_dict(torch.load(alignment_best_fname, weights_only=True))
+        checkpoints.load(self.classifier, classifier_best_fname)
+        checkpoints.load(self.alignment_model, alignment_best_fname)
 
         if os.path.exists(initial_alignment_fname):
             os.remove(initial_alignment_fname)
