@@ -69,6 +69,7 @@ class Config(BaseModel):
     classifier: ClassifierConfig
     unet: UNetConfig
     verbose: bool
+    results_root: str = "results"  # run folders are created under this (relative to where the run is started)
     ablation: str = "normal"  # see ablations.py; recorded here so every run says which variant it is
 
 class DataLoaderSet(BaseModel):

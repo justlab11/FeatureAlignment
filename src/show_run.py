@@ -1,12 +1,12 @@
 """
 Prints a readable summary of a run from its event stream, and compares two spans on the same validation images.
 
-    python show_run.py <experiment>                     summary of the experiment's latest run
-    python show_run.py <experiment>/runs/<run_id>       a specific run (its logs/ folder or events.jsonl also work)
-    python show_run.py <run>/logs --run-id 2026...      a specific run (a folder can hold several)
-    python show_run.py <run>/logs --curves mixed 3      epoch-by-epoch alignment and head-fit curves for one span
-    python show_run.py <run>/logs --compare mixed pre 3        paired comparison of the unaligned model and span 3
-    python show_run.py <run>/logs --compare mixed 3 8 --split test
+    python src/show_run.py <experiment>                     summary of the experiment's latest run
+    python src/show_run.py <experiment>/runs/<run_id>       a specific run (its logs/ folder or events.jsonl also work)
+    python src/show_run.py <run>/logs --run-id 2026...      a specific run (a folder can hold several)
+    python src/show_run.py <run>/logs --curves mixed 3      epoch-by-epoch alignment and head-fit curves for one span
+    python src/show_run.py <run>/logs --compare mixed pre 3        paired comparison of the unaligned model and span 3
+    python src/show_run.py <run>/logs --compare mixed 3 8 --split test
 
 `--compare` needs the per-example predictions the cascade saves next to the other result files
 (`<run>/files/<role>-predictions.npz`); an exact McNemar test says whether the two spans really differ on the images

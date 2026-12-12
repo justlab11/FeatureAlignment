@@ -19,6 +19,7 @@ import datasetops as do
 from pathlib import Path
 from typing import Union, Tuple
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from type_defs import MetaConfig, Config
 
 def load_meta_config(file_path) -> MetaConfig:
@@ -308,7 +309,7 @@ def main(data_folder="data"):
         try:
             subprocess.run([
                 "python",
-                "main.py",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "main.py"),
                 "--config_fname",
                 fname
             ], env=env)

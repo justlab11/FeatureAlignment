@@ -91,8 +91,9 @@ def main(config_fname, estimate_out):
     # <identifier>/runs/<run_id>/       one folder per run, never overwritten: models/ files/ images/ logs/ config.yaml
     # (a GPU-estimate pass is not a run and writes to <identifier>/estimate/)
     RUN_ID: str = runlog.new_run_id()
-    RUN_DIR: str = os.path.join(CLASSIFIER_ID, "estimate" if estimate_out else os.path.join("runs", RUN_ID))
-    PRETRAINED_FOLDER: str = os.path.join(CLASSIFIER_ID, "pretrained")
+    EXPERIMENT_DIR: str = os.path.join(CONFIG.results_root, CLASSIFIER_ID)
+    RUN_DIR: str = os.path.join(EXPERIMENT_DIR, "estimate" if estimate_out else os.path.join("runs", RUN_ID))
+    PRETRAINED_FOLDER: str = os.path.join(EXPERIMENT_DIR, "pretrained")
     MODEL_FOLDER: str = os.path.join(RUN_DIR, "models")
     FILE_FOLDER: str = os.path.join(RUN_DIR, "files")
     IMAGE_FOLDER: str = os.path.join(RUN_DIR, "images")
@@ -103,7 +104,7 @@ def main(config_fname, estimate_out):
         os.makedirs(folder, exist_ok=True)
     if not estimate_out:
         shutil.copy(config_fname, os.path.join(RUN_DIR, "config.yaml"))
-        with open(os.path.join(CLASSIFIER_ID, "latest_run.txt"), "w") as f:
+        with open(os.path.join(EXPERIMENT_DIR, "latest_run.txt"), "w") as f:
             f.write(RUN_ID)
 
     # enable reproducibility

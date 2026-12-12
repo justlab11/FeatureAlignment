@@ -21,11 +21,24 @@ classifier head is then fine-tuned on target images plus translated source image
 
 ## Layout
 
-| File | What it holds |
+```
+src/            all the code; scripts are run from the repo root as `python src/<script>.py`
+experiments/    what to run and what came of it
+  basic/          meta.yaml, notes.md, configs/ (the generated per-pair configs)
+  ablations/      PLANS.md (git-ignored running list) and one folder per ablation, each with meta.yaml, notes.md, configs/
+configs/        hand-written single-run configs (older ones use an outdated schema)
+scripts/        data preparation and the Office-31 seed sweep (run_comparisons.py)
+notebooks/      exploration notebooks, including the toy 3D divergence experiments
+tests/          `python -m pytest tests` (needs `pip install pytest`)
+legacy/         git-ignored: old outputs and dead code, kept out of the way
+data/ results/  git-ignored: datasets, and the run folders (see "Where results go")
+paper/
+```
+
+| `src/` file | What it holds |
 |---|---|
 | `main.py` | One experiment: data, pretraining, cascade, plots, results |
 | `run_main.py` | Builds many configs from a meta config and runs them (optionally in parallel, using GPU memory estimates) |
-| `run_comparisons.py` | Comparison sweeps over seeds and dataset pairs |
 | `trainer.py` | `ClassifierTrainer`, `AlignmentTrainer`, `FullTrainer` (the cascade) |
 | `blocks.py` | **Splitting a network into blocks**; the cascade works on this list |
 | `objectives.py` | **The alignment loss**: divergence, output anchor, layer weighting |
@@ -35,8 +48,6 @@ classifier head is then fine-tuned on target images plus translated source image
 | `checkpoints.py` | `.pt` files that carry their own metadata |
 | `show_run.py` | Reads a run's event stream: summary, curves, paired comparison of spans |
 | `models.py`, `losses.py`, `datasets.py`, `samplers.py`, `transforms.py`, `plotters.py`, `estimates.py`, `helpers.py`, `type_defs.py` | Architectures, divergences, data, batch samplers, augmentation, plots, GPU memory estimates, utilities, config models |
-| `main_unet.py` | Older notebook-style script, kept for reference; not used by `main.py` |
-| `ABLATION_PLANS.md` | Running list of ablations and their status |
 
 ## Install
 
@@ -51,16 +62,20 @@ pip install -r requirements.txt
 ## Running
 
 ```bash
-python main.py --config_fname configs/SVHN=1000+MNIST=49000_small_ebsw_noattn.yaml     # one experiment
-python run_main.py --config_fname configs/META_config.yaml                              # generate configs from a meta config and run them
-python run_main.py --config_fname configs/META_config.yaml --max_parallel 2             # several at once if the GPU memory estimates fit
-python main.py --config_fname <config> --estimate_out est.json                          # only write GPU memory estimates
+python src/main.py --config_fname experiments/basic/configs/SVHN=1000+MNIST=49000_small_ebsw_noattn.yaml   # one run
+python src/run_main.py --config_fname experiments/basic/meta.yaml                    # generate configs from a meta config and run them
+python src/run_main.py --config_fname experiments/ablations/unfreeze_body/meta.yaml  # an ablation
+python src/run_main.py --config_fname <meta> --max_parallel 2                        # several at once if the GPU memory estimates fit
+python src/main.py --config_fname <config> --estimate_out est.json                   # only write GPU memory estimates
 ```
+
+Always run from the repo root (data paths in configs are relative to it). Each experiment folder's `notes.md` says what
+it is for and is where its results and conclusions get written down.
 
 ### Where results go
 
 ```
-<identifier>/                       identifier = classifier.identifier + image size, loss, classifier, unet
+results/<identifier>/               (`results_root` in the config; identifier = classifier.identifier + image size, loss, classifier, unet)
   pretrained/                       base / mixed / contrast classifiers, shared by every run of this experiment
   runs/<run_id>/                    one folder per run, never overwritten
     config.yaml                     the config the run used
@@ -77,11 +92,11 @@ run's settings when it is loaded (see Checkpoints); to force a retrain, delete t
 ## Reading a run
 
 ```bash
-python show_run.py <identifier>                        # latest run: status, git commit, data, model sources, per-span table
-python show_run.py <identifier>/runs/<run_id>          # a specific run
-python show_run.py <identifier> --curves mixed 3       # epoch curves of the alignment and head fits for one span
-python show_run.py <identifier> --compare mixed pre 3  # exact McNemar test: unaligned model vs span 3 on the same images
-python show_run.py <identifier> --compare mixed 3 8 --split test
+python src/show_run.py results/<identifier>                # latest run: status, git commit, data, model sources, per-span table
+python src/show_run.py results/<identifier>/runs/<run_id>  # a specific run
+python src/show_run.py results/<identifier> --curves mixed 3       # epoch curves of the alignment and head fits for one span
+python src/show_run.py results/<identifier> --compare mixed pre 3  # exact McNemar test: unaligned model vs span 3 on the same images
+python src/show_run.py results/<identifier> --compare mixed 3 8 --split test
 ```
 
 `events.jsonl` has one JSON object per line, written and flushed as things happen, so it survives a crash and can be
@@ -132,11 +147,12 @@ unet:
   head_fit_blocks: null          # with body_lr_scale > 0: train only the last N body blocks (needs split: blocks)
   max_inner_iterations: null     # 1 drops the inner loop
 save_locations: {model_folder: models, file_folder: files, image_folder: images, logs_folder: logs}   # unused
+results_root: results            # run folders are created here
 verbose: false
 ablation: normal
 ```
 
-A meta config (`run_main.py`) lists datasets, pairs and the axes to sweep. Datasets are looked up in
+A meta config (`run_main.py`; the generated per-run configs are written to `configs/` next to it) lists datasets, pairs and the axes to sweep. Datasets are looked up in
 `dataset_registry.py`, so `folder` and `num_classes` can be left out:
 
 ```yaml
@@ -209,5 +225,4 @@ dicts: they still load, with a warning that nothing could be verified. Any other
 - The small image size is 32x32 and the large one is 224x224.
 - The no-stride ResNet-9 has very wide early representations, which is what limits the large setting and the memory
   needed by the early spans; `estimates.py` computes the requirement from a CPU-only pass.
-- Not every experiment from the paper's folder is a command here; `ABLATION_PLANS.md` tracks what is planned, what
-  needs code and what is done.
+- `experiments/ablations/PLANS.md` (git-ignored) tracks what is planned, what needs code and what is done.

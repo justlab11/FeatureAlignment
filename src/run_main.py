@@ -14,6 +14,9 @@ import ablations
 import dataset_registry
 from type_defs import MetaConfig, Config
 
+# main.py sits next to this file; the runs are started from the repo root so relative data paths in the configs work
+MAIN_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
+
 # load the config into a format we can work with
 def load_meta_config(file_path) -> MetaConfig:
     with open(file_path, "r") as f:
@@ -91,7 +94,7 @@ def target_split_pcts(pair, dataset_name: str, dataset_len: int, train_size: int
 def estimate_peak_bytes(fname: str, env: dict) -> int | None:
     """Per-process GPU memory a run needs, from a CPU-only `main.py --estimate_out` pass (None if that failed)."""
     out = fname.replace(".yaml", ".gpu.json")
-    result = subprocess.run([sys.executable, "main.py", "--config_fname", fname, "--estimate_out", out], env=env)
+    result = subprocess.run([sys.executable, MAIN_SCRIPT, "--config_fname", fname, "--estimate_out", out], env=env)
     if result.returncode != 0:
         return None
     with open(out) as f:
@@ -148,7 +151,7 @@ def run_jobs(jobs: list[str], max_parallel: int, memory_margin: float, env: dict
             reserved += peaks.get(job, 0)
             print("Starting run for config:", job)
             log = open(job.replace(".yaml", ".stdout.log"), "w") if max_parallel > 1 else None
-            proc = subprocess.Popen([sys.executable, "main.py", "--config_fname", job], env=env, stdout=log, stderr=subprocess.STDOUT if log else None)
+            proc = subprocess.Popen([sys.executable, MAIN_SCRIPT, "--config_fname", job], env=env, stdout=log, stderr=subprocess.STDOUT if log else None)
             running[job] = (proc, log)
 
         if queue or running:
@@ -184,6 +187,10 @@ def main(config_fname, max_parallel, memory_margin):
         raise ValueError("Dataset problems:\n  " + "\n  ".join(dict.fromkeys(problems)))
 
     ablations.validate(meta_config.ablations)
+
+    # the generated run configs are written next to the meta config (experiments/<...>/configs/)
+    configs_dir = os.path.join(os.path.dirname(os.path.abspath(config_fname)), "configs")
+    os.makedirs(configs_dir, exist_ok=True)
 
     dataset_options = meta_config.datasets
     #dataset_sizes = [i/10 for i in range(1, 10)]
@@ -254,7 +261,7 @@ def main(config_fname, max_parallel, memory_margin):
         config.unet.attention = unet_attention
 
         suffix = "" if ablation == "normal" else f"_{ablation}"
-        fname = f"configs/{target_dataset.name}={round(config.dataset.target.train_pct * target_ds_len)}+{source_dataset.name}={int(source_ds_len * pct)}_{img_size}_{unet_loss}_{'attn' if unet_attention else 'noattn'}{suffix}.yaml"
+        fname = f"{configs_dir}/{target_dataset.name}={round(config.dataset.target.train_pct * target_ds_len)}+{source_dataset.name}={int(source_ds_len * pct)}_{img_size}_{unet_loss}_{'attn' if unet_attention else 'noattn'}{suffix}.yaml"
         if fname in seen:  # e.g. a train-size axis that a pair's own target_train_size overrides
             continue
         seen.add(fname)

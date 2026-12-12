@@ -19,4 +19,6 @@ configs/extra
 runpodctl.exe
 misc
 paper
-ABLATION_PLANS.md
+experiments/ablations/PLANS.md
+legacy/
+results/
