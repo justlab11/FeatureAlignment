@@ -11,6 +11,7 @@ import os
 from copy import deepcopy
 
 import ablations
+import dataset_registry
 from type_defs import MetaConfig, Config
 
 # load the config into a format we can work with
@@ -69,16 +70,7 @@ def target_split_pcts(pair, dataset_name: str, dataset_len: int, train_size: int
     (train, val, test) fractions of the target dataset. Defaults follow the dataset family; a pair's own
     target_*_size values (image counts) win. test is None when it should be whatever train and val leave over.
     """
-    name = dataset_name.lower()
-    test = None
-    if "mnist" in name or name == "svhn":
-        train = min(1.0, train_size / dataset_len)
-        # hold out 10% for test; the rest of the target images stay unused (and available to a paired source)
-        test = 0.1
-    elif "cifar10" in name:
-        train = min(1.0, 4000 / dataset_len)
-    else:
-        train = .8
+    train, test = dataset_registry.split_fractions(dataset_name, dataset_len, train_size)
     val = min(.1, (1 - train) / 2)
 
     # smaller validation sets make every epoch's validation pass (the bulk of the run time) much cheaper
@@ -169,6 +161,12 @@ def run_jobs(jobs: list[str], max_parallel: int, memory_margin: float, env: dict
 def main(config_fname, max_parallel, memory_margin):
     meta_config: MetaConfig = load_meta_config(config_fname)
 
+    # every dataset comes from dataset_registry.py; the meta config may leave out folder / num_classes (the registry's
+    # values are used) or override them
+    for dataset in meta_config.datasets:
+        registered = dataset_registry.get(dataset.name)
+        dataset.folder = dataset.folder or registered.folder
+        dataset.num_classes = dataset.num_classes or registered.num_classes
     dataset_map = {dataset.name: dataset for dataset in meta_config.datasets}
 
     # check if any datasets were not defined by the dataset
@@ -179,6 +177,12 @@ def main(config_fname, max_parallel, memory_margin):
         if pair.source not in dataset_map:
             raise ValueError(f"Invalid dataset: {pair.source}")
     
+    problems = [p for pair in meta_config.dataset_pairs for name in (pair.target, pair.source)
+                for p in dataset_registry.check(dataset_registry.Dataset(name, dataset_map[name].folder, dataset_map[name].num_classes,
+                                                                          dataset_registry.get(name).family))]
+    if problems:
+        raise ValueError("Dataset problems:\n  " + "\n  ".join(dict.fromkeys(problems)))
+
     ablations.validate(meta_config.ablations)
 
     dataset_options = meta_config.datasets

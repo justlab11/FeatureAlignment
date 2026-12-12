@@ -93,9 +93,9 @@ class ModelSet(BaseModel):
     contrast: Any
 
 class MetaDatasetConfig(BaseModel):
-    name: str
-    folder: str
-    num_classes: int
+    name: str  # must be in dataset_registry.py
+    folder: str | None = None  # default: the registry's folder
+    num_classes: int | None = None  # default: the registry's class count
 
 class MetaDatasetPair(BaseModel):
     target: str
