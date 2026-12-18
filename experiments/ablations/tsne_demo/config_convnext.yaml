@@ -1,0 +1,21 @@
+# Same demo with a ConvNeXt-Tiny classifier (from scratch, 2x2 stem for 32 px images) instead of ResNet-9. See config.yaml.
+target: {name: MNIST, folder: data/mnist_32, train: 100, val: 1000, test: 10000}
+source: {name: Texture_MNIST, folder: data/texture_mnist_32, train: 5000, val: 1000, test: 5000}
+seeds: [72, 73, 74]
+batch_size: 32
+classifier_model: convnext_tiny
+classifier_split: blocks
+epochs: {target: 100, source: 20, mixed: 100, contrast: 100}
+contrast_temperature: 0.05
+tsne: {points_per_domain: 1000, perplexity: 30, knn_k: 5}
+unet:
+  epochs: 30
+  base_channels: 32
+  noise_channels: 8
+  loss: ebsw
+  val_images: 200                # images used to validate the alignment each epoch (the full 1000 made validation 10x the cost of training)
+  frozen_model: target
+  tsne_spans: [9, 5, 0]
+results_root: results/tsne_demo_convnext
+classifier_lr: 1.0e-3     # ConvNeXt diverged at the ResNet's 1e-2 (SGD); 1e-3 and 3e-4 both reach ~73% target accuracy
+main_span: 5              # 10 representations (0..9); 5 = after stage 2 / the middle of the network, like span 4 of 9 for ResNet-9

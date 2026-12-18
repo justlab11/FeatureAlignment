@@ -1,0 +1,25 @@
+# Small-scale demo: where do target and source samples land for each kind of model, and does a UNet trained against the
+# frozen target model move the source toward the target? Self-contained: nothing in src/ is changed for it.
+target: {name: MNIST, folder: data/mnist_32, train: 100, val: 1000, test: 10000}              # image counts
+source: {name: Texture_MNIST, folder: data/texture_mnist_32, train: 5000, val: 1000, test: 5000}
+seeds: [72, 73, 74]              # the t-SNE and the UNet stage use the first one
+batch_size: 32
+classifier_model: resnet9
+# epochs. One epoch of the target / mixed / contrast models is one pass over the 100 target images (each paired with a
+# random same-class source image), which is how main.py defines an epoch; the source model's epoch is a pass over its
+# 5000 source images, so it gets fewer.
+epochs: {target: 100, source: 20, mixed: 100, contrast: 100}
+contrast_temperature: 0.05
+tsne: {points_per_domain: 1000, perplexity: 30, knn_k: 5}
+unet:                            # stage 2 (2_unet_only.py)
+  epochs: 30
+  base_channels: 32
+  noise_channels: 8
+  loss: ebsw
+  val_images: 200                # images used to validate the alignment each epoch (the full 1000 made validation 10x the cost of training)
+  frozen_model: target           # the pretrained model the UNet is aligned against; never trained in stage 2
+  tsne_spans: [8, 4, 0]          # spans (first layer of the span) shown in the stage-2 t-SNE
+results_root: results/tsne_demo
+# ablations added after the first suite (ResNet-9, MNIST <- Texture_MNIST):
+noise_ablation: true      # part 4: noise at every decoder scale (common.MultiScaleNoiseUNET), learned and fixed blend weights; coarse scales only
+spans_all_seeds: true     # the span sweep over every seed (it ran for the first seed only before)

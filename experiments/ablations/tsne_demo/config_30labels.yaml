@@ -1,0 +1,22 @@
+# Bare-minimum baseline at a low label count: MNIST (30 target labels = 3 per class) <- Texture_MNIST (200 source images), ResNet-9.
+# Chosen from the label pilot (target-only 57% at 30 labels, 85% at 100) so there is headroom. Same settings as config.yaml otherwise.
+target: {name: MNIST, folder: data/mnist_32, train: 30, val: 1000, test: 10000}
+source: {name: Texture_MNIST, folder: data/texture_mnist_32, train: 200, val: 1000, test: 5000}
+seeds: [72, 73, 74]
+batch_size: 32
+classifier_model: resnet9
+# 30 labels is one batch of 32 per epoch instead of 4 at 100 labels, so epochs are 4x for the same number of updates
+# (these are the epochs the label pilot used: results/tsne_demo/labels_30, mixed_pilot)
+epochs: {target: 400, source: 80, mixed: 400, contrast: 400}
+contrast_temperature: 0.05
+tsne: {points_per_domain: 1000, perplexity: 30, knn_k: 5}
+unet:
+  epochs: 30
+  base_channels: 32
+  noise_channels: 8
+  loss: ebsw
+  val_images: 200
+  frozen_model: target
+  tsne_spans: [8, 4, 0]
+skip: [contrast, source, mean]   # only the target and mixed classifiers are trained
+results_root: results/tsne_demo_30labels

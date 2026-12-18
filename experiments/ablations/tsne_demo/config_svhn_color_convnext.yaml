@@ -1,0 +1,31 @@
+# Same demo with a ConvNeXt-Tiny classifier (from scratch, 2x2 stem for 32 px images) instead of ResNet-9. See config.yaml.
+target: {name: SVHN, folder: data/house_mnist_32, train: 1000, val: 1000, test: 10000}
+source: {name: MNIST on coloured backgrounds, folder: data/mnist_color_32, train: 5000, val: 1000, test: 5000}
+seeds: [72, 73, 74]
+batch_size: 32
+classifier_model: convnext_tiny
+classifier_split: blocks
+epochs: {target: 100, source: 20, mixed: 100, contrast: 100}
+contrast_temperature: 0.05
+tsne: {points_per_domain: 1000, perplexity: 30, knn_k: 5}
+unet:
+  epochs: 30
+  base_channels: 32
+  noise_channels: 8
+  loss: ebsw
+  val_images: 200                # images used to validate the alignment each epoch (the full 1000 made validation 10x the cost of training)
+  frozen_model: target
+  tsne_spans: [9, 5, 0]
+results_root: results/tsne_demo_svhn_color_convnext
+classifier_lr: 3.0e-4     # AdamW (common.py swaps it in for the trainer SGD): ConvNeXt stays at chance on SVHN with SGD at 1e-3 to 3e-2; AdamW 3e-4 reaches ~53%
+main_span: 5              # 10 representations (0..9); 5 = after stage 2 / the middle of the network, like span 4 of 9 for ResNet-9
+# SVHN (target, 1000 labels) <- MNIST on plain coloured backgrounds (source; data/mnist_color_32 from make_color_mnist.py), an intermediate-distance pair between
+# MNIST <- Texture_MNIST and the SVHN <- MNIST stress test. Settings as in
+# the SVHN <- MNIST config: with 10x the labels an epoch has ~4x the
+# class-pure batches, so the UNet runs a quarter of the epochs (same ~5000 updates). Label ablation around 1000; the contrastive
+# frozen model and the mean layer weighting (uninformative on the first pair) are not run.
+unet_epochs_scale: 0.25
+labels_ablation: [100, 5000]
+skip: [contrast, mean]
+classifier_optimizer: adamw
+noise_ablation: true   # part 4: noise at every decoder scale (common.MultiScaleNoiseUNET), learned and fixed blend weights

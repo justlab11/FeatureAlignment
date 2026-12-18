@@ -158,7 +158,15 @@ def split_sequential(net: nn.Module) -> list[nn.Module]:
     return list(net.children())
 
 
+@register_split("convnext")
+def split_convnext(net: nn.Module) -> list[nn.Module]:
+    """Stem, the four stages with the downsampling layers between them, the pooling, and norm + flatten + linear as head."""
+    return list(net.features.children()) + [net.avgpool, net.classifier]
+
+
 def family(name: str) -> str:
+    if "convnext" in name:
+        return "convnext"
     if "resnet" in name:
         return "resnet"
     if "vgg" in name:
@@ -171,6 +179,12 @@ def build(name: str, num_classes: int) -> BlockNet:
     if name == "resnet9":
         import models  # the 4-stage CIFAR-style ResNet used everywhere else lives next to the other architectures
         net = models.ResNet(models.BasicBlock, [1, 1, 1, 1])
+    elif family(name) == "convnext":
+        net = getattr(tv_models, name)(weights=None, num_classes=num_classes)
+        # 32 px images: the 4x4 / stride 4 stem would leave an 8x8 map, so use 2x2 / stride 2 (16x16, down to 2x2)
+        stem = net.features[0][0]
+        net.features[0][0] = nn.Conv2d(stem.in_channels, stem.out_channels, kernel_size=2, stride=2)
+        return BlockNet(SPLITS["convnext"](net))
     else:
         net = getattr(tv_models, name)(weights=None)
     if family(name) == "resnet":
